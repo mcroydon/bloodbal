@@ -548,11 +548,11 @@ priv fn admin_http_call(
     }
     defer { std.sys.Net.close_quiet(move fd) }
 
-    let req = std.bytes.Bytes.with_capacity(128)
+    let req = std.bytes.Bytes.with_capacity(160)
     req.push_str(method)
     req.push_byte(' ')
     req.push_str(path)
-    req.push_str(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    req.push_str(" HTTP/1.1\r\nHost: localhost\r\nX-Bloodbal-Admin: 1\r\nConnection: close\r\n\r\n")
     let _ = std.sys.Net.send(fd, req.view_of())?
 
     let raw = std.bytes.Bytes.with_capacity(2048)

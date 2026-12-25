@@ -71,6 +71,8 @@ Always restricted to loopback TCP or a `0o600` Unix domain socket:
 - `POST /pools/<name>/<idx>/weight/<w>` — Adjust backend weight live
 - `POST /reload` — Trigger live configuration reload across all workers (same as `SIGHUP`)
 
+*(On loopback TCP `--admin`, requests require a loopback `Host` header, and mutating `POST` requests require `-H "X-Bloodbal-Admin: 1"` or `Content-Type: application/json` to prevent browser CSRF / DNS rebinding.)*
+
 Attach the interactive `pkg/tui` live dashboard to a running instance:
 
 ```sh

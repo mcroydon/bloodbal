@@ -19,6 +19,7 @@ priv const IO_CHUNK_BYTES: u64 = 16_384u64
 priv const POLL_SLICE_NS: u64 = 25_000_000u64 // 25 ms tick for timeouts & graceful stop checks
 priv const MAX_UPSTREAM_ATTEMPTS: u32 = 2u32
 priv const MAX_INTERIM_RESPONSES: u32 = 8u32
+priv const MAX_ADMIN_CONNECTIONS: u32 = 32u32
 
 /// Connection lifecycle phase for one active client slot.
 @derive(Eq, Show, Copy)
@@ -191,6 +192,7 @@ pub struct Engine {
     priv pending_logs: Vec<str>
     priv slots: Vec<ConnSlot>
     priv active_conns: u32
+    priv admin_conns: u32
 }
 
 /// Compiles an `Engine` from a validated `proxy.Config`.
@@ -222,6 +224,7 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
         pending_logs: [],
         slots: [],
         active_conns: 0u32,
+        admin_conns: 0u32,
     }
 }
 
@@ -462,7 +465,11 @@ priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) 
     let was_admin = eng.slots[s].is_admin
     eng.slots[s].is_admin = false
     eng.slots[s].phase = .Free
-    if !was_admin && eng.active_conns > 0u32 {
+    if was_admin {
+        if eng.admin_conns > 0u32 {
+            eng.admin_conns = eng.admin_conns - 1u32
+        }
+    } else if eng.active_conns > 0u32 {
         eng.active_conns = eng.active_conns - 1u32
     }
 }
@@ -1057,8 +1064,9 @@ priv fn try_parse_request(
             let wire = eng.slots[s].c_rx.view_of()
             if eng.slots[s].is_admin {
                 let target_str = std.bytes.to_str(head.target.slice(wire)) ?? "/"
+                let is_unix_admin = eng.config.admin is .Some(.Unix { .. })
                 let reply = std.bytes.Bytes.with_capacity(512)
-                handle_admin_request(mut eng, head.method, target_str, now, mut reply)
+                handle_admin_request(mut eng, head.method, target_str, head.headers, wire, is_unix_admin, now, mut reply)
                 eng.slots[s].c_tx = move reply
                 eng.slots[s].phase = .FlushAndClose
                 eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
@@ -2017,6 +2025,11 @@ priv fn accept_admin(
         let _ = std.os.into_raw(move l)
         let .Some(client_fd) = move accepted else { break }
 
+        if eng.admin_conns >= MAX_ADMIN_CONNECTIONS {
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+
         let raw_fd = std.os.into_raw(move client_fd)
         let s = alloc_slot(mut eng)
         eng.slots[s].is_admin = true
@@ -2029,11 +2042,13 @@ priv fn accept_admin(
         eng.slots[s].c_tx.clear()
         eng.slots[s].phase = .ReadReqHead
         eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
+        eng.admin_conns = eng.admin_conns + 1u32
         if !poll_watch(mut poll, raw_fd, client_token(s), std.sys.Interest.of(.Readable)) {
             close_raw_net(raw_fd)
             eng.slots[s].client_fd = -1i32
             eng.slots[s].is_admin = false
             eng.slots[s].phase = .Free
+            eng.admin_conns = eng.admin_conns - 1u32
         }
         continue
     }

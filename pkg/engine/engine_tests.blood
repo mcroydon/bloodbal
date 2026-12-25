@@ -518,23 +518,23 @@ test "end-to-end Perlbal admin plane: /status, /pools, /metrics, live drain, und
             let t_proxy = fork { run_proxy_with_admin_raw(toml_cfg, proxy_raw, admin_raw, stop)? }
 
             // Live drain backend 0 via admin API BEFORE traffic -> both requests must go to backend 1!
-            let dr = roundtrip_close(admin_port, "POST /pools/api/0/drain HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let dr = roundtrip_close(admin_port, "POST /pools/api/0/drain HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bloodbal-Admin: 1\r\nConnection: close\r\n\r\n")
             let h1 = roundtrip_close(proxy_port, "GET /1 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             let h2 = roundtrip_close(proxy_port, "GET /2 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
 
-            let pj = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
-            let mt = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let pj = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            let mt = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
 
             // Undrain backend 0 and update its weight to 5 live
-            let _ = roundtrip_close(admin_port, "POST /pools/api/0/undrain HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
-            let wr = roundtrip_close(admin_port, "POST /pools/api/0/weight/5 HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
-            let rr = roundtrip_close(admin_port, "POST /reload HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let _ = roundtrip_close(admin_port, "POST /pools/api/0/undrain HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bloodbal-Admin: 1\r\nConnection: close\r\n\r\n")
+            let wr = roundtrip_close(admin_port, "POST /pools/api/0/weight/5 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bloodbal-Admin: 1\r\nConnection: close\r\n\r\n")
+            let rr = roundtrip_close(admin_port, "POST /reload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
             assert rr.contains("200 OK") && rr.contains("\"reload_requested\":true")
 
             // Drain backend 1 so next request hits newly-undrained backend 0
-            let _ = roundtrip_close(admin_port, "POST /pools/api/1/drain HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let _ = roundtrip_close(admin_port, "POST /pools/api/1/drain HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bloodbal-Admin: 1\r\nConnection: close\r\n\r\n")
             let _ = roundtrip_close(proxy_port, "GET /3 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
-            let sj = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let sj = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
 
             stop.store(true, .Release)
             let _ = std.tasks.Task.join_ok(move t_b0)
@@ -606,7 +606,7 @@ test "end-to-end live config hot-reload preserves backend state, updates routes,
             let t_proxy = fork { run_proxy_with_reload_raw(initial_toml, reloaded_toml, proxy_raw, admin_raw, cmd)? }
 
             // Drain backend 1 in pool `api` before reload and verify /v1 hits backend-0 and /v2 is 404.
-            let _ = roundtrip_close(admin_port, "POST /pools/api/1/drain HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let _ = roundtrip_close(admin_port, "POST /pools/api/1/drain HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bloodbal-Admin: 1\r\nConnection: close\r\n\r\n")
             let v1 = roundtrip_close(proxy_port, "GET /v1/hello HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             let v2_pre = roundtrip_close(proxy_port, "GET /v2/hello HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
 
@@ -614,7 +614,7 @@ test "end-to-end live config hot-reload preserves backend state, updates routes,
             cmd.store(1u64, .Release)
             let mut_ok = false
             for _ in 0u64..80u64 {
-                let s = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+                let s = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
                 if s.contains("\"reloads_failed\":1") {
                     mut_ok = true
                     break
@@ -626,7 +626,7 @@ test "end-to-end live config hot-reload preserves backend state, updates routes,
             cmd.store(2u64, .Release)
             let status_final = ""
             for _ in 0u64..80u64 {
-                let s = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+                let s = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
                 if s.contains("\"reloads_succeeded\":1") {
                     status_final = move s
                     break
@@ -635,8 +635,8 @@ test "end-to-end live config hot-reload preserves backend state, updates routes,
 
             // 3. New route `/v2` now routes to backend-1, while `api[1]` preserved draining state.
             let v2_post = roundtrip_close(proxy_port, "GET /v2/hello HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
-            let pa = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
-            let ma = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let pa = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            let ma = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
 
             cmd.store(3u64, .Release)
             let _ = std.tasks.Task.join_ok(move t_b0)
@@ -794,7 +794,7 @@ test "end-to-end active background HTTP health checks mark failing backend unhea
             let went_unhealthy = false
             let d1 = std.sys.Clock.now() + 2_000_000_000u64
             while std.sys.Clock.now() < d1 {
-                let pj = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+                let pj = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
                 if pj.contains("\"active_healthy\":false") && pj.contains("\"healthy\":1") {
                     went_unhealthy = true
                     break
@@ -810,13 +810,13 @@ test "end-to-end active background HTTP health checks mark failing backend unhea
             let recovered = false
             let d2 = std.sys.Clock.now() + 2_000_000_000u64
             while std.sys.Clock.now() < d2 {
-                let pj = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+                let pj = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
                 if !pj.contains("\"active_healthy\":false") && pj.contains("\"healthy\":2") {
                     recovered = true
                     break
                 }
             }
-            let mt = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let mt = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
 
             stop.store(true, .Release)
             let _ = std.tasks.Task.join_ok(move t_b0)
@@ -886,8 +886,8 @@ test "end-to-end slow-client upload disk spooling streams large CL and chunked b
 
             let a = roundtrip_close(proxy_port, cl_req)
             let b = roundtrip_close(proxy_port, ch_req)
-            let sj = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
-            let mt = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let sj = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            let mt = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
 
             stop.store(true, .Release)
             let _ = std.tasks.Task.join_ok(move t_up)
@@ -1018,5 +1018,37 @@ test "security: PROXY UNKNOWN fails closed with ACLs and strips spoofed X-Forwar
             (move r, move st)
         }
         assert resp.ends_with("\r\n\r\nxff=none")
+    }
+}
+
+test "security: TCP admin plane blocks DNS rebinding, cross-origin/cross-site requests, and CSRF POSTs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+        let (admin_port, admin_raw) = bind_ephemeral()?
+
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\nadmin = \"127.0.0.1:$admin_port\"\n[[pools]]\nname = \"api\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"api\"\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let (r_host, r_origin, r_sfs, r_csrf, r_ok) = scope {
+            let t_proxy = fork { run_proxy_with_admin_raw(toml_cfg, proxy_raw, admin_raw, stop)? }
+
+            let a_host = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: evil.example:9090\r\nConnection: close\r\n\r\n")
+            let a_origin = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: 127.0.0.1:$admin_port\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n")
+            let a_sfs = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: localhost:$admin_port\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n")
+            let a_csrf = roundtrip_close(admin_port, "POST /pools/api/0/drain HTTP/1.1\r\nHost: 127.0.0.1:$admin_port\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n")
+            let a_ok = roundtrip_close(admin_port, "POST /pools/api/0/drain HTTP/1.1\r\nHost: localhost:$admin_port\r\nX-Bloodbal-Admin: 1\r\nConnection: close\r\n\r\n")
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join(move t_proxy)
+            (move a_host, move a_origin, move a_sfs, move a_csrf, move a_ok)
+        }
+        close_raw_net(up_raw)
+
+        assert r_host.contains("403 Forbidden")
+        assert r_origin.contains("403 Forbidden")
+        assert r_sfs.contains("403 Forbidden")
+        assert r_csrf.contains("403 Forbidden")
+        assert r_ok.contains("200 OK") && r_ok.contains("\"draining\":true")
     }
 }

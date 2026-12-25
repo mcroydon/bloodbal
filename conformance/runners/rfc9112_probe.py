@@ -199,11 +199,15 @@ def main() -> int:
         )
         check("RFC 9110 §7.6.1 hop-by-hop & reproxy scrub", b"xauth= reproxy= " in r, repr(r[:200]))
 
-        # 4. Admin control plane & Prometheus metrics
-        st = raw_exchange(admin_port, b"GET /status HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+        # 4. Admin control plane, DNS rebinding / CSRF defense, & Prometheus metrics
+        st = raw_exchange(admin_port, b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         check("Admin GET /status JSON", b"200 OK" in st and b"\"engine\":\"bloodbal-poll-h1\"" in st, repr(st[:160]))
-        mt = raw_exchange(admin_port, b"GET /metrics HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+        mt = raw_exchange(admin_port, b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         check("Admin GET /metrics Prometheus", b"200 OK" in mt and b"bloodbal_requests_completed_total" in mt, repr(mt[:200]))
+        rebind = raw_exchange(admin_port, b"GET /status HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
+        check("Admin DNS rebinding rejected (403)", b"403 Forbidden" in rebind, repr(rebind[:160]))
+        csrf = raw_exchange(admin_port, b"POST /reload HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        check("Admin POST without X-Bloodbal-Admin CSRF rejected (403)", b"403 Forbidden" in csrf, repr(csrf[:160]))
 
         # 5. Process survived every probe without trapping!
         check("Zero traps (process alive after all probes)", proc.poll() is None, f"rc={proc.returncode}")

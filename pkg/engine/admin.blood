@@ -268,14 +268,116 @@ priv fn find_pool_by_name(eng: Engine, name: str) -> Option<u64> {
     .None
 }
 
+/// True if `host_bytes` names a strictly loopback host (`localhost`, `127.0.0.0/8`, or `[::1]`)
+/// with optional `:port` (defends against browser DNS rebinding on TCP `--admin`).
+priv fn is_loopback_admin_host(host_bytes: [u8]) -> bool {
+    if !h1.is_valid_host_value(host_bytes) {
+        return false
+    }
+    let norm = proxy.normalize_host_bytes(host_bytes)
+    if norm == "localhost" || norm == "[::1]" {
+        return true
+    }
+    match try std.sys.IpAddr.parse(norm) {
+        .Ok(ip) => proxy.is_loopback_ip(ip)
+        .Err(_) => false
+    }
+}
+
+/// True if an HTTP `Origin` header value is a strictly loopback `http://` origin.
+priv fn is_safe_admin_origin(origin_bytes: [u8]) -> bool {
+    let n = origin_bytes.len()
+    if n <= 7u64 {
+        return false
+    }
+    if h1.ascii_lower(origin_bytes[0]) != 'h'
+        || h1.ascii_lower(origin_bytes[1]) != 't'
+        || h1.ascii_lower(origin_bytes[2]) != 't'
+        || h1.ascii_lower(origin_bytes[3]) != 'p'
+        || origin_bytes[4] != ':'
+        || origin_bytes[5] != '/'
+        || origin_bytes[6] != '/'
+    {
+        return false
+    }
+    is_loopback_admin_host(origin_bytes[7..n])
+}
+
+/// True if `val` begins with `application/json` (ASCII case-insensitive), which requires a CORS preflight.
+priv fn is_json_content_type(val: [u8]) -> bool {
+    if val.len() < 16u64 {
+        return false
+    }
+    if !h1.eq_ignore_ascii_case_str(val[0..16], "application/json") {
+        return false
+    }
+    val.len() == 16u64 || val[16] == ';' || val[16] == ' ' || val[16] == '\t'
+}
+
 /// Dispatches one parsed HTTP/1.1 admin request against `eng`, writing the full HTTP response into `out`.
+///
+/// Defends loopback TCP admin sockets against browser DNS rebinding and cross-site CSRF:
+/// - Validates `Host` is strictly loopback (`localhost`, `127.0.0.0/8`, `[::1]`).
+/// - Rejects non-loopback `Origin` and cross-site `Sec-Fetch-Site` headers.
+/// - Requires `X-Bloodbal-Admin` or `Content-Type: application/json` on TCP `POST` mutations.
 pub fn handle_admin_request(
     mut eng: Engine,
     method: h1.Method,
     target: str,
+    headers: Vec<h1.Header>,
+    wire: [u8],
+    is_unix_admin: bool,
     now: u64,
     mut out: std.bytes.Bytes,
 ) {
+    // 1. DNS rebinding defense on TCP admin sockets: require strictly loopback Host header.
+    if !is_unix_admin {
+        let host_ok = match h1.find_header(headers, wire, "host") {
+            .Some(sp) => is_loopback_admin_host(sp.slice(wire))
+            .None => false
+        }
+        if !host_ok {
+            write_admin_response(mut out, 403u16, "application/json", std.bytes.of_str("{\"error\":\"forbidden host\"}\n"))
+            return
+        }
+    }
+
+    // 2. Reject cross-origin / cross-site browser requests unconditionally.
+    if h1.find_header(headers, wire, "origin") is .Some(origin_sp) {
+        if !is_safe_admin_origin(origin_sp.slice(wire)) {
+            write_admin_response(mut out, 403u16, "application/json", std.bytes.of_str("{\"error\":\"forbidden origin\"}\n"))
+            return
+        }
+    }
+    if h1.find_header(headers, wire, "sec-fetch-site") is .Some(sfs_sp) {
+        let sfs = sfs_sp.slice(wire)
+        if !h1.eq_ignore_ascii_case_str(sfs, "same-origin") && !h1.eq_ignore_ascii_case_str(sfs, "none") {
+            write_admin_response(mut out, 403u16, "application/json", std.bytes.of_str("{\"error\":\"cross-site request forbidden\"}\n"))
+            return
+        }
+    }
+
+    // 3. Browser CSRF defense on TCP POST mutations: require a non-CORS-simple header.
+    if !is_unix_admin && method == .Post {
+        let has_admin_hdr = match h1.find_header(headers, wire, "x-bloodbal-admin") {
+            .Some(sp) => !sp.is_empty()
+            .None => false
+        }
+        let has_json_ct = match h1.find_header(headers, wire, "content-type") {
+            .Some(sp) => is_json_content_type(sp.slice(wire))
+            .None => false
+        }
+        if !has_admin_hdr && !has_json_ct {
+            write_admin_response(
+                mut out,
+                403u16,
+                "application/json",
+                std.bytes.of_str("{\"error\":\"admin POST requires X-Bloodbal-Admin header or application/json content-type\"}\n"),
+            )
+            return
+        }
+    }
+
     // Strip optional query string.
     let path = match try target.split_once("?") {
         .Ok(pair) => pair.before
