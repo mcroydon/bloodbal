@@ -16,6 +16,8 @@ pub struct Args {
     allow_non_loopback: bool,
     @cli.Command(help: "Graceful shutdown drain timeout in milliseconds", default: "5000")
     drain_ms: u64,
+    @cli.Command(short: "w", help: "Number of reactor worker threads (uses SO_REUSEPORT when > 1)", default: "1")
+    workers: u32,
     @cli.Command(help: "Access log format: none, json, or combined", default: "")
     access_log: str,
     @cli.Command(help: "Validate configuration and exit", default: "false")
@@ -68,6 +70,73 @@ priv layer LoopbackPeer: proxy.PeerInfo {
     }
 }
 
+/// Runs one worker reactor in multi-worker (`SO_REUSEPORT`) mode.
+priv fn run_worker(
+    worker_id: u32,
+    config_path: str,
+    listen_str: str,
+    upstream_str: str,
+    admin_str: str,
+    access_log_str: str,
+    allow_non_loopback: bool,
+    drain_ms: u64,
+    stop_flag: std.sync.Atomic<bool>,
+    reload_gen: std.sync.Atomic<u64>,
+) -> engine.Stats needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let worker_args = Args {
+        config: config_path.clone(),
+        listen: listen_str.clone(),
+        upstream: upstream_str.clone(),
+        admin: if worker_id == 0u32 { admin_str.clone() } else { "" },
+        allow_non_loopback,
+        drain_ms,
+        workers: 1u32,
+        access_log: access_log_str.clone(),
+        check_config: false,
+        top: false,
+    }
+    let eng = try {
+        let cfg = load_config(worker_args)?
+        if worker_id > 0u32 {
+            cfg.admin = .None
+        }
+        engine.Engine.new(move cfg)?
+    } catch {
+        proxy.ConfigError { message } => fail std.sys.io(.Invalid, message)
+        std.Malformed { .. } => fail std.sys.io(.Invalid, "invalid UTF-8 config")
+        _ => ?
+    }
+    let seen_gen = reload_gen.load(.Acquire)
+    provide { LoopbackPeer } {
+        eng.serve_controlled_with_log(drain_ms, true, { =>
+            if stop_flag.load(.Acquire) {
+                return engine.LoopAction.DrainAndStop
+            }
+            let cur_gen = reload_gen.load(.Acquire)
+            if cur_gen != seen_gen {
+                seen_gen = cur_gen
+                if !config_path.is_empty() {
+                    let reloaded = try {
+                        let next_cfg = load_config(worker_args)?
+                        if worker_id > 0u32 {
+                            next_cfg.admin = .None
+                        }
+                        move next_cfg
+                    } catch {
+                        proxy.ConfigError { .. } => return engine.LoopAction.ReloadFailed
+                        std.sys.IoError { .. } => return engine.LoopAction.ReloadFailed
+                        std.Malformed { .. } => return engine.LoopAction.ReloadFailed
+                    }
+                    return engine.LoopAction.Reload { config: move reloaded }
+                }
+            }
+            engine.LoopAction.Continue
+        }) { line =>
+            std.sys.Stdio.write_out("$line\n") ?? ()
+        }?
+    }
+}
+
 pub fn main() -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -97,7 +166,15 @@ pub fn main() -> u8 needs {
                 run_dashboard(admin_target)?
             }
         }
+        if parsed.workers == 0u32 || parsed.workers > 128u32 {
+            fail proxy.ConfigError.new("--workers must be between 1 and 128")
+        }
         let cfg = load_config(parsed)?
+        if parsed.workers > 1u32 {
+            if cfg.listen is .Unix { .. } {
+                fail proxy.ConfigError.new("--workers > 1 requires a TCP listener (SO_REUSEPORT)")
+            }
+        }
         let summary = format_summary(cfg)
         let eng = engine.Engine.new(move cfg)?
         if parsed.check_config {
@@ -107,6 +184,75 @@ pub fn main() -> u8 needs {
 
         let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
         defer { std.sys.Signals.close(move signals) ?? () }
+
+        if parsed.workers > 1u32 {
+            std.sys.Stdio.eprintln("$summary workers=${parsed.workers} (SO_REUSEPORT)")
+            let stop_flag = std.sync.Atomic.new(false)
+            let reload_gen = std.sync.Atomic.new(0u64)
+            let n_workers = parsed.workers
+            let cfg_p = parsed.config.clone()
+            let lis_p = parsed.listen.clone()
+            let up_p = parsed.upstream.clone()
+            let adm_p = parsed.admin.clone()
+            let log_p = parsed.access_log.clone()
+            let allow_nl = parsed.allow_non_loopback
+            let drain_ms = parsed.drain_ms
+
+            let total_stats = provide { std.tasks.PoolTasks } {
+                scope {
+                    let tasks: Vec<std.tasks.Task<engine.Stats, std.sys.IoError>> = []
+                    for wi in 0u32..n_workers {
+                        let t = fork {
+                            run_worker(wi, cfg_p, lis_p, up_p, adm_p, log_p, allow_nl, drain_ms, stop_flag, reload_gen)?
+                        }
+                        tasks.push(move t)
+                    }
+
+                    loop {
+                        let sig = std.sys.Signals.wait(signals, .Some(50_000_000u64)) ?? .None
+                        match sig {
+                            .Some(.Int) | .Some(.Term) => {
+                                stop_flag.store(true, .Release)
+                                break
+                            }
+                            .Some(.Hup) => {
+                                if cfg_p.is_empty() {
+                                    std.sys.Stdio.eprintln("bloodbal: SIGHUP ignored (zero-config mode has no --config file)")
+                                } else {
+                                    std.sys.Stdio.eprintln("bloodbal: SIGHUP reloading $n_workers workers")
+                                    let _ = reload_gen.fetch_add(1u64, .AcqRel)
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+
+                    let agg = engine.Stats {}
+                    for t in move tasks {
+                        if std.tasks.Task.join(move t) is .Ok(ws) {
+                            agg.connections_accepted = agg.connections_accepted + ws.connections_accepted
+                            agg.connections_denied = agg.connections_denied + ws.connections_denied
+                            agg.requests_completed = agg.requests_completed + ws.requests_completed
+                            agg.requests_failed = agg.requests_failed + ws.requests_failed
+                            agg.reproxy_files_served = agg.reproxy_files_served + ws.reproxy_files_served
+                            agg.reproxy_urls_served = agg.reproxy_urls_served + ws.reproxy_urls_served
+                            agg.upgrades_tunneled = agg.upgrades_tunneled + ws.upgrades_tunneled
+                            agg.upstream_retries = agg.upstream_retries + ws.upstream_retries
+                            agg.pool_hits = agg.pool_hits + ws.pool_hits
+                            agg.pool_misses = agg.pool_misses + ws.pool_misses
+                            agg.reloads_succeeded = agg.reloads_succeeded + ws.reloads_succeeded
+                            agg.reloads_failed = agg.reloads_failed + ws.reloads_failed
+                            agg.req_bodies_spooled = agg.req_bodies_spooled + ws.req_bodies_spooled
+                        }
+                    }
+                    agg
+                }
+            }
+            std.sys.Stdio.eprintln(
+                "bloodbal: stopped ($n_workers workers, accepted=${total_stats.connections_accepted} ok=${total_stats.requests_completed} err=${total_stats.requests_failed} reproxy_files=${total_stats.reproxy_files_served} spooled=${total_stats.req_bodies_spooled})"
+            )
+            return 0
+        }
 
         std.sys.Stdio.eprintln("$summary")
         let stats = provide { LoopbackPeer } {

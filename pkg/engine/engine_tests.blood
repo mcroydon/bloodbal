@@ -896,3 +896,55 @@ test "end-to-end slow-client upload disk spooling streams large CL and chunked b
         assert st.req_bodies_spooled == 2u64
     }
 }
+
+priv fn run_reuseport_worker(
+    toml_cfg: str,
+    stop: std.sync.Atomic<bool>,
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+    let eng = try {
+        let cfg = proxy.Config.from_toml(toml_cfg)?
+        Engine.new(move cfg)?
+    } catch {
+        proxy.ConfigError { message } => fail std.sys.io(.Invalid, message)
+    }
+    eng.serve_controlled_with_log(500u64, true, { =>
+        if stop.load(.Acquire) { LoopAction.DrainAndStop } else { LoopAction.Continue }
+    }) { _ => () }?
+}
+
+test "end-to-end multi-worker SO_REUSEPORT serves concurrent requests across 2 reactor threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, probe_raw) = bind_ephemeral()?
+        close_raw_net(probe_raw)
+
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let (ok_count, st1, st2) = scope {
+            let t_up = fork { run_tagged_backend(up_raw, "worker-ok", 8u64) }
+            let w1 = fork { run_reuseport_worker(toml_cfg, stop)? }
+            let w2 = fork { run_reuseport_worker(toml_cfg, stop)? }
+
+            let passed: u64 = 0u64
+            let deadline = std.sys.Clock.now() + 3_000_000_000u64
+            while passed < 8u64 && std.sys.Clock.now() < deadline {
+                let r = roundtrip_close(proxy_port, "GET /w HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                if r.ends_with("\r\n\r\nworker-ok") {
+                    passed = passed + 1u64
+                }
+            }
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let s1 = std.tasks.Task.join(move w1)
+            let s2 = std.tasks.Task.join(move w2)
+            (passed, move s1, move s2)
+        }
+
+        assert ok_count == 8u64
+        let a = st1?
+        let b = st2?
+        assert a.requests_completed + b.requests_completed == 8u64
+    }
+}

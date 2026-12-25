@@ -2,8 +2,8 @@ Package {
     name: "bloodbal"
     version: "0.1.0"
     entry: "bloodbal.main"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
     ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "h1" }
