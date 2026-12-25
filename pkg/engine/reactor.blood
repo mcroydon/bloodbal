@@ -14,6 +14,13 @@ namespace engine
 
 priv const TOKEN_LISTENER: u64 = 1u64
 priv const TOKEN_ADMIN_LISTENER: u64 = 2u64
+priv const TOKEN_UPSTREAM_FD_BASE: u64 = 2_000_000u64
+priv const INTEREST_NONE: u8 = 0u8
+priv const INTEREST_R: u8 = 1u8
+priv const INTEREST_W: u8 = 2u8
+priv const INTEREST_RW: u8 = 3u8
+priv const SWEEP_INTERVAL_MS: u64 = 100u64
+priv const HC_TICK_INTERVAL_MS: u64 = 25u64
 priv const BACKPRESSURE_WATERMARK: u64 = 65_536u64
 priv const IO_CHUNK_BYTES: u64 = 16_384u64
 priv const POLL_SLICE_NS: u64 = 25_000_000u64 // 25 ms tick for timeouts & graceful stop checks
@@ -52,6 +59,8 @@ priv struct ConnSlot {
     is_admin: bool
     client_fd: i32
     upstream_fd: i32
+    c_interest: u8
+    u_interest: u8
     file_stream: FileStream
     has_file: bool
     peer: proxy.PeerIdentity
@@ -119,6 +128,8 @@ priv fn ConnSlot.empty() -> ConnSlot {
         is_admin: false,
         client_fd: -1i32,
         upstream_fd: -1i32,
+        c_interest: INTEREST_NONE,
+        u_interest: INTEREST_NONE,
         file_stream: FileStream { fd: -1i32, offset: 0u64, remaining: 0u64 },
         has_file: false,
         peer: .Unknown,
@@ -192,6 +203,8 @@ pub struct Engine {
     priv health_probes: Vec<HealthProbe>
     priv pending_logs: Vec<str>
     priv slots: Vec<ConnSlot>
+    priv up_fd_owner: Vec<i64>
+    priv tick_ns: u64
     priv active_conns: u32
     priv admin_conns: u32
 }
@@ -225,6 +238,8 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
         health_probes: [],
         pending_logs: [],
         slots: [],
+        up_fd_owner: [],
+        tick_ns: 0u64,
         active_conns: 0u32,
         admin_conns: 0u32,
     }
@@ -323,8 +338,91 @@ priv fn client_token(slot: u64) -> std.sys.Token {
     std.sys.Token { raw: (slot + 2u64) * 2u64 }
 }
 
-priv fn upstream_token(slot: u64) -> std.sys.Token {
-    std.sys.Token { raw: (slot + 2u64) * 2u64 + 1u64 }
+priv fn upstream_fd_token(fd: i32) -> std.sys.Token {
+    std.sys.Token { raw: TOKEN_UPSTREAM_FD_BASE + fd.to_u64() }
+}
+
+priv fn set_up_fd_owner(mut eng: Engine, fd: i32, owner: i64) {
+    if fd < 0i32 {
+        return
+    }
+    let idx = fd.to_u64()
+    let need = idx + 1u64
+    if eng.up_fd_owner.len() < need {
+        eng.up_fd_owner.reserve(need - eng.up_fd_owner.len())
+        while eng.up_fd_owner.len() < need {
+            eng.up_fd_owner.push(-1i64)
+        }
+    }
+    eng.up_fd_owner[idx] = owner
+}
+
+priv fn get_up_fd_owner(eng: Engine, fd: i32) -> i64 {
+    if fd < 0i32 {
+        return -1i64
+    }
+    let idx = fd.to_u64()
+    if idx < eng.up_fd_owner.len() {
+        eng.up_fd_owner[idx]
+    } else {
+        -1i64
+    }
+}
+
+priv fn sync_fd_interest(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    token: std.sys.Token,
+    cur: u8,
+    want: u8,
+) -> u8 needs { std.sys.Poll } {
+    if fd < 0i32 {
+        return INTEREST_NONE
+    }
+    if cur == want {
+        return cur
+    }
+    if want == INTEREST_NONE {
+        poll_drop(mut poll, fd)
+        return INTEREST_NONE
+    }
+    let interest = if want == INTEREST_RW {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want == INTEREST_W {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let ok = if cur == INTEREST_NONE {
+        try {
+            std.sys.Poll.register(mut poll, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                try {
+                    std.sys.Poll.modify(mut poll, fd, token, interest)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        }
+    } else {
+        try {
+            std.sys.Poll.modify(mut poll, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                try {
+                    std.sys.Poll.register(mut poll, fd, token, interest)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        }
+    }
+    if ok { want } else { cur }
 }
 
 priv fn poll_watch(mut poll: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
@@ -418,21 +516,30 @@ priv fn release_slot_resources(mut eng: Engine, mut poll: std.sys.Poller, s: u64
     }
     let ufd = eng.slots[s].upstream_fd
     if ufd >= 0i32 {
-        poll_drop(mut poll, ufd)
+        let u_int = eng.slots[s].u_interest
         eng.slots[s].upstream_fd = -1i32
+        eng.slots[s].u_interest = INTEREST_NONE
+        set_up_fd_owner(mut eng, ufd, -1i64)
         let same_gen = eng.slots[s].upstream_gen == eng.config_gen
         if pool_upstream && !eng.slots[s].is_reproxy_url && same_gen {
             let pidx = eng.slots[s].pool_idx
             let bidx = eng.slots[s].backend_idx
             if pidx.to_u64() < eng.pools.len() && bidx.to_u64() < eng.pools[pidx.to_u64()].backends.len() {
                 let max_idle = eng.pools[pidx.to_u64()].max_idle_per_backend
-                eng.idle_pool.put(pidx, bidx, ufd, now, max_idle)
-            } else {
-                close_raw_net(ufd)
+                if eng.idle_pool.put_if_room(pidx, bidx, ufd, now, max_idle) {
+                    // Keep idle FD registered `.Readable` with its persistent FD token (0 syscalls when already R!).
+                    let reg = sync_fd_interest(mut poll, ufd, upstream_fd_token(ufd), u_int, INTEREST_R)
+                    if reg != INTEREST_R {
+                        let _ = eng.idle_pool.evict_fd(mut poll, ufd)
+                    }
+                    return
+                }
             }
-        } else {
-            close_raw_net(ufd)
         }
+        if u_int != INTEREST_NONE {
+            poll_drop(mut poll, ufd)
+        }
+        close_raw_net(ufd)
     }
 }
 
@@ -466,9 +573,12 @@ priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) 
     release_slot_resources(mut eng, mut poll, s, false, now)
     let cfd = eng.slots[s].client_fd
     if cfd >= 0i32 {
-        poll_drop(mut poll, cfd)
+        if eng.slots[s].c_interest != INTEREST_NONE {
+            poll_drop(mut poll, cfd)
+        }
         close_raw_net(cfd)
         eng.slots[s].client_fd = -1i32
+        eng.slots[s].c_interest = INTEREST_NONE
     }
     eng.slots[s].c_rx.clear()
     eng.slots[s].c_tx.clear()
@@ -490,11 +600,11 @@ priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) 
 }
 
 /// Records a formatted access log line into `eng.pending_logs` if access logging is enabled.
-priv fn emit_access_log(mut eng: Engine, s: u64, status: u16, bytes_sent: u64) needs { std.sys.Clock } {
+priv fn emit_access_log(mut eng: Engine, s: u64, status: u16, bytes_sent: u64) {
     if eng.config.access_log == .None || eng.slots[s].is_admin {
         return
     }
-    let now_ns = std.sys.Clock.now()
+    let now_ns = eng.tick_ns
     let start_ns = eng.slots[s].exchange_start_ns
     let lat_us = if start_ns > 0u64 && now_ns >= start_ns { (now_ns - start_ns) / 1000u64 } else { 0u64 }
     let pidx = eng.slots[s].pool_idx.to_u64()
@@ -583,7 +693,7 @@ priv fn reset_for_next_request(mut eng: Engine, s: u64, now: u64) needs { std.sy
     eng.slots[s].deadline_ms = now + eng.config.limits.idle_timeout_ms
 }
 
-/// Synchronizes poll interests for client and upstream sockets of slot `s`.
+/// Synchronizes poll interests for client and upstream sockets of slot `s` (0 syscalls when unchanged).
 priv fn sync_interests(mut eng: Engine, mut poll: std.sys.Poller, s: u64) needs { std.sys.Poll } {
     let phase = eng.slots[s].phase
     if phase == .Free {
@@ -592,29 +702,21 @@ priv fn sync_interests(mut eng: Engine, mut poll: std.sys.Poller, s: u64) needs 
     let cfd = eng.slots[s].client_fd
     let ufd = eng.slots[s].upstream_fd
 
-    let want_c_read = match phase {
-        .ProxyProto | .ReadReqHead => true
-        .BufferReqBody => eng.slots[s].c_rx.len() < BACKPRESSURE_WATERMARK
-        .Tunnel => !eng.slots[s].client_eof && eng.slots[s].u_tx.len() < BACKPRESSURE_WATERMARK
-        _ => false
-    }
+    // Keep client_fd persistently `.Readable` across keep-alive exchanges to avoid kevent/epoll_ctl churn.
+    let want_c_read = phase != .FlushAndClose
+        && !(phase == .Tunnel && eng.slots[s].client_eof)
+        && eng.slots[s].c_rx.len() < BACKPRESSURE_WATERMARK
+        && !(phase == .Tunnel && eng.slots[s].u_tx.len() >= BACKPRESSURE_WATERMARK)
     let want_c_write = !eng.slots[s].c_tx.is_empty() || phase == .SendFile
+    let want_c: u8 = (if want_c_read { INTEREST_R } else { 0u8 }) | (if want_c_write { INTEREST_W } else { 0u8 })
 
     if cfd >= 0i32 {
-        if want_c_read && want_c_write {
-            let _ = poll_watch(mut poll, cfd, client_token(s), std.sys.Interest.of(.Readable).with(.Writable))
-        } else if want_c_write {
-            let _ = poll_watch(mut poll, cfd, client_token(s), std.sys.Interest.of(.Writable))
-        } else if want_c_read {
-            let _ = poll_watch(mut poll, cfd, client_token(s), std.sys.Interest.of(.Readable))
-        } else {
-            poll_drop(mut poll, cfd)
-        }
+        eng.slots[s].c_interest = sync_fd_interest(mut poll, cfd, client_token(s), eng.slots[s].c_interest, want_c)
     }
 
     if ufd >= 0i32 {
         let want_u_read = match phase {
-            .ReadRespHead => true
+            .SendUpstream | .ReadRespHead => true
             .RelayRespBody => eng.slots[s].c_tx.len() < BACKPRESSURE_WATERMARK
             .Tunnel => !eng.slots[s].upstream_eof && eng.slots[s].c_tx.len() < BACKPRESSURE_WATERMARK
             _ => false
@@ -623,16 +725,9 @@ priv fn sync_interests(mut eng: Engine, mut poll: std.sys.Poller, s: u64) needs 
         let want_u_write = phase == .ConnectUpstream
             || (phase == .SendUpstream && (!eng.slots[s].u_tx.is_empty() || has_spool_left))
             || (phase == .Tunnel && !eng.slots[s].u_tx.is_empty())
+        let want_u: u8 = (if want_u_read { INTEREST_R } else { 0u8 }) | (if want_u_write { INTEREST_W } else { 0u8 })
 
-        if want_u_read && want_u_write {
-            let _ = poll_watch(mut poll, ufd, upstream_token(s), std.sys.Interest.of(.Readable).with(.Writable))
-        } else if want_u_write {
-            let _ = poll_watch(mut poll, ufd, upstream_token(s), std.sys.Interest.of(.Writable))
-        } else if want_u_read {
-            let _ = poll_watch(mut poll, ufd, upstream_token(s), std.sys.Interest.of(.Readable))
-        } else {
-            poll_drop(mut poll, ufd)
-        }
+        eng.slots[s].u_interest = sync_fd_interest(mut poll, ufd, upstream_fd_token(ufd), eng.slots[s].u_interest, want_u)
     }
 }
 
@@ -735,7 +830,7 @@ priv fn start_upstream_attempt(
     eng.slots[s].u_rx.clear()
     eng.slots[s].resp_any_bytes = false
     eng.slots[s].resp_interim_count = 0u32
-    eng.slots[s].req_start_ns = std.sys.Clock.now()
+    eng.slots[s].req_start_ns = eng.tick_ns
 
     if eng.slots[s].is_reproxy_url {
         let ip = match try std.sys.IpAddr.parse(eng.slots[s].reproxy_host) {
@@ -757,14 +852,20 @@ priv fn start_upstream_attempt(
         let started = try std.sys.Net.connect_start(target_addr)
         match move started {
             .Ok(.Connected { fd }) => {
-                eng.slots[s].upstream_fd = std.os.into_raw(move fd)
+                let ufd = std.os.into_raw(move fd)
+                eng.slots[s].upstream_fd = ufd
+                eng.slots[s].u_interest = INTEREST_NONE
+                set_up_fd_owner(mut eng, ufd, s.to_i64())
                 build_upstream_request(mut eng, s)
                 eng.slots[s].phase = .SendUpstream
                 eng.slots[s].deadline_ms = now + eng.config.limits.upstream_header_timeout_ms
                 drive_send_upstream(mut eng, mut poll, s, now)
             }
             .Ok(.InProgress { fd }) => {
-                eng.slots[s].upstream_fd = std.os.into_raw(move fd)
+                let ufd = std.os.into_raw(move fd)
+                eng.slots[s].upstream_fd = ufd
+                eng.slots[s].u_interest = INTEREST_NONE
+                set_up_fd_owner(mut eng, ufd, s.to_i64())
                 build_upstream_request(mut eng, s)
                 eng.slots[s].phase = .ConnectUpstream
                 eng.slots[s].deadline_ms = now + eng.config.limits.upstream_connect_timeout_ms
@@ -790,8 +891,10 @@ priv fn start_upstream_attempt(
     // Try reusing a pooled keep-alive socket first (unless Upgrade requires a fresh connection).
     let idle_ttl = eng.pools[pidx].idle_timeout_ms
     if !eng.slots[s].req_has_upgrade {
-        if eng.idle_pool.take(eng.slots[s].pool_idx, bidx, now, idle_ttl) is .Some(reused_fd) {
+        if eng.idle_pool.take(mut poll, eng.slots[s].pool_idx, bidx, now, idle_ttl) is .Some(reused_fd) {
             eng.slots[s].upstream_fd = reused_fd
+            eng.slots[s].u_interest = INTEREST_R
+            set_up_fd_owner(mut eng, reused_fd, s.to_i64())
             eng.slots[s].reused_conn = true
             build_upstream_request(mut eng, s)
             eng.slots[s].phase = .SendUpstream
@@ -812,14 +915,20 @@ priv fn start_upstream_attempt(
             let started = try std.sys.Net.connect_start(addr)
             match move started {
                 .Ok(.Connected { fd }) => {
-                    eng.slots[s].upstream_fd = std.os.into_raw(move fd)
+                    let ufd = std.os.into_raw(move fd)
+                    eng.slots[s].upstream_fd = ufd
+                    eng.slots[s].u_interest = INTEREST_NONE
+                    set_up_fd_owner(mut eng, ufd, s.to_i64())
                     build_upstream_request(mut eng, s)
                     eng.slots[s].phase = .SendUpstream
                     eng.slots[s].deadline_ms = now + eng.config.limits.upstream_header_timeout_ms
                     drive_send_upstream(mut eng, mut poll, s, now)
                 }
                 .Ok(.InProgress { fd }) => {
-                    eng.slots[s].upstream_fd = std.os.into_raw(move fd)
+                    let ufd = std.os.into_raw(move fd)
+                    eng.slots[s].upstream_fd = ufd
+                    eng.slots[s].u_interest = INTEREST_NONE
+                    set_up_fd_owner(mut eng, ufd, s.to_i64())
                     build_upstream_request(mut eng, s)
                     eng.slots[s].phase = .ConnectUpstream
                     eng.slots[s].deadline_ms = now + eng.config.limits.upstream_connect_timeout_ms
@@ -837,7 +946,10 @@ priv fn start_upstream_attempt(
                         handle_upstream_failure(mut eng, mut poll, s, .ConnectFailed, now)
                         return
                     }
-                    eng.slots[s].upstream_fd = std.os.into_raw(move fd)
+                    let ufd = std.os.into_raw(move fd)
+                    eng.slots[s].upstream_fd = ufd
+                    eng.slots[s].u_interest = INTEREST_NONE
+                    set_up_fd_owner(mut eng, ufd, s.to_i64())
                     build_upstream_request(mut eng, s)
                     eng.slots[s].phase = .SendUpstream
                     eng.slots[s].deadline_ms = now + eng.config.limits.upstream_header_timeout_ms
@@ -1154,7 +1266,7 @@ priv fn try_parse_request(
                                 // OPTIONS with Max-Forwards: 0 answered directly by proxy.
                                 eng.slots[s].req_method_str = "OPTIONS"
                                 eng.slots[s].req_target = std.bytes.to_str(head.target.slice(wire)) ?? "*"
-                                eng.slots[s].exchange_start_ns = std.sys.Clock.now()
+                                eng.slots[s].exchange_start_ns = eng.tick_ns
                                 eng.slots[s].resp_status = 200u16
                                 eng.slots[s].resp_bytes_sent = 0u64
                                 eng.slots[s].c_tx.clear()
@@ -1255,7 +1367,7 @@ priv fn try_parse_request(
             eng.slots[s].req_method_str = move method_str
             eng.slots[s].req_target = move rewritten
             eng.slots[s].req_host = move host_str
-            eng.slots[s].exchange_start_ns = std.sys.Clock.now()
+            eng.slots[s].exchange_start_ns = eng.tick_ns
             eng.slots[s].resp_status = 0u16
             eng.slots[s].resp_bytes_sent = 0u64
             eng.slots[s].reproxy_kind = ""
@@ -1300,7 +1412,7 @@ priv fn finish_exchange(
     now: u64,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     if !eng.slots[s].is_reproxy_url && eng.slots[s].upstream_fd >= 0i32 && eng.slots[s].upstream_gen == eng.config_gen {
-        let elapsed_ns = std.sys.Clock.now() - eng.slots[s].req_start_ns
+        let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
         let pidx = eng.slots[s].pool_idx.to_u64()
         if pidx < eng.pools.len() {
             eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
@@ -1409,7 +1521,7 @@ priv fn advance_resp_body(
         } else {
             // Upstream finished cleanly; release/pool upstream now and finish flushing client.
             if !eng.slots[s].is_reproxy_url && eng.slots[s].upstream_fd >= 0i32 && eng.slots[s].upstream_gen == eng.config_gen {
-                let elapsed_ns = std.sys.Clock.now() - eng.slots[s].req_start_ns
+                let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
                 let pidx = eng.slots[s].pool_idx.to_u64()
                 if pidx < eng.pools.len() {
                     eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
@@ -1514,7 +1626,7 @@ priv fn try_parse_response(
                 .Denied { reason: _ } => {
                     // Never leak internal reproxy URLs or mount paths to the client.
                     if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
-                        let elapsed_ns = std.sys.Clock.now() - eng.slots[s].req_start_ns
+                        let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
                         eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
                     }
                     fail_client(mut eng, mut poll, s, 502u16, "reproxy policy denied\n", now)
@@ -1525,7 +1637,7 @@ priv fn try_parse_response(
                     let no_extra = eng.slots[s].u_rx.len() == head.head_len
                     let can_pool = head.keep_alive && no_extra && (head.framing == .None || head.framing == .ContentLength { len: 0u64 })
                     if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
-                        let elapsed_ns = std.sys.Clock.now() - eng.slots[s].req_start_ns
+                        let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
                         eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
                     }
                     release_slot_resources(mut eng, mut poll, s, can_pool, now)
@@ -1574,7 +1686,7 @@ priv fn try_parse_response(
                     let no_extra = eng.slots[s].u_rx.len() == head.head_len
                     let can_pool = head.keep_alive && no_extra && (head.framing == .None || head.framing == .ContentLength { len: 0u64 })
                     if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
-                        let elapsed_ns = std.sys.Clock.now() - eng.slots[s].req_start_ns
+                        let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
                         eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
                     }
                     release_slot_resources(mut eng, mut poll, s, can_pool, now)
@@ -1859,7 +1971,18 @@ priv fn on_slot_event(
                 close_slot(mut eng, mut poll, s, now)
                 return
             }
-            drive_send_file(mut eng, mut poll, s, now)
+            if readable && eng.slots[s].c_rx.len() < BACKPRESSURE_WATERMARK {
+                match recv_some(eng.slots[s].client_fd, mut eng.slots[s].c_rx, IO_CHUNK_BYTES) {
+                    .Ended | .Failed => {
+                        close_slot(mut eng, mut poll, s, now)
+                        return
+                    }
+                    _ => ()
+                }
+            }
+            if writable || !eng.slots[s].c_tx.is_empty() || eng.slots[s].has_file {
+                drive_send_file(mut eng, mut poll, s, now)
+            }
             sync_interests(mut eng, mut poll, s)
             return
         }
@@ -1867,6 +1990,15 @@ priv fn on_slot_event(
             if dead {
                 close_slot(mut eng, mut poll, s, now)
                 return
+            }
+            if readable && eng.slots[s].c_rx.len() < BACKPRESSURE_WATERMARK {
+                match recv_some(eng.slots[s].client_fd, mut eng.slots[s].c_rx, IO_CHUNK_BYTES) {
+                    .Ended | .Failed => {
+                        close_slot(mut eng, mut poll, s, now)
+                        return
+                    }
+                    _ => ()
+                }
             }
             if writable && !eng.slots[s].c_tx.is_empty() {
                 match flush_buf(eng.slots[s].client_fd, mut eng.slots[s].c_tx) {
@@ -2088,6 +2220,8 @@ priv fn accept_all(
         eng.slots[s].is_admin = false
         eng.slots[s].client_fd = raw_fd
         eng.slots[s].upstream_fd = -1i32
+        eng.slots[s].c_interest = INTEREST_NONE
+        eng.slots[s].u_interest = INTEREST_NONE
         eng.slots[s].has_file = false
         eng.slots[s].peer = peer
         eng.slots[s].trusted_peer = trusted
@@ -2104,11 +2238,14 @@ priv fn accept_all(
         eng.active_conns = eng.active_conns + 1u32
         eng.stats.connections_accepted = eng.stats.connections_accepted + 1u64
 
-        if !poll_watch(mut poll, raw_fd, client_token(s), std.sys.Interest.of(.Readable)) {
+        let reg = sync_fd_interest(mut poll, raw_fd, client_token(s), INTEREST_NONE, INTEREST_R)
+        if reg != INTEREST_R {
             close_raw_net(raw_fd)
             eng.slots[s].client_fd = -1i32
             eng.slots[s].phase = .Free
             eng.active_conns = eng.active_conns - 1u32
+        } else {
+            eng.slots[s].c_interest = INTEREST_R
         }
         continue
     }
@@ -2141,6 +2278,8 @@ priv fn accept_admin(
         eng.slots[s].is_admin = true
         eng.slots[s].client_fd = raw_fd
         eng.slots[s].upstream_fd = -1i32
+        eng.slots[s].c_interest = INTEREST_NONE
+        eng.slots[s].u_interest = INTEREST_NONE
         eng.slots[s].has_file = false
         eng.slots[s].peer = .Unknown
         eng.slots[s].trusted_peer = true
@@ -2149,12 +2288,15 @@ priv fn accept_admin(
         eng.slots[s].phase = .ReadReqHead
         eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
         eng.admin_conns = eng.admin_conns + 1u32
-        if !poll_watch(mut poll, raw_fd, client_token(s), std.sys.Interest.of(.Readable)) {
+        let reg = sync_fd_interest(mut poll, raw_fd, client_token(s), INTEREST_NONE, INTEREST_R)
+        if reg != INTEREST_R {
             close_raw_net(raw_fd)
             eng.slots[s].client_fd = -1i32
             eng.slots[s].is_admin = false
             eng.slots[s].phase = .Free
             eng.admin_conns = eng.admin_conns - 1u32
+        } else {
+            eng.slots[s].c_interest = INTEREST_R
         }
         continue
     }
@@ -2187,7 +2329,7 @@ priv fn sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, now: u64) need
             }
         }
     }
-    let _ = eng.idle_pool.evict_expired(now, eng.config.limits.idle_timeout_ms)
+    let _ = eng.idle_pool.evict_expired(mut poll, now, eng.config.limits.idle_timeout_ms)
 }
 
 /// Runs the single-poller HTTP/1.1 reverse proxy on `listener` (and optional `admin_listener`),
@@ -2250,9 +2392,14 @@ pub fn Engine.serve_full(
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let draining = false
     let drain_deadline: u64 = 0u64
+    let init_ns = std.sys.Clock.now()
+    eng.tick_ns = init_ns
+    let init_ms = init_ns / 1_000_000u64
+    let next_sweep_ms = init_ms + SWEEP_INTERVAL_MS
+    let next_hc_ms = init_ms
 
     loop {
-        let now = now_ms()
+        let now = eng.tick_ns / 1_000_000u64
         if eng.admin_reload_pending {
             eng.admin_reload_pending = false
             on_admin_reload()
@@ -2281,13 +2428,28 @@ pub fn Engine.serve_full(
             break
         }
 
-        if !draining {
+        if !draining && (eng.health_gen != eng.config_gen || (!eng.health_probes.is_empty() && now >= next_hc_ms)) {
             drive_health_checks(mut eng, mut poll, now)
+            next_hc_ms = now + HC_TICK_INTERVAL_MS
         }
 
         let wait_res = try std.sys.Poll.wait(mut poll, mut ready, .Some(POLL_SLICE_NS))
+        let tick_ns = std.sys.Clock.now()
+        eng.tick_ns = tick_ns
+        let tick_now = tick_ns / 1_000_000u64
         if wait_res.is_ok() {
-            let tick_now = now_ms()
+            // Pass 1: evict any idle pooled upstream sockets that received EOF/error/unsolicited bytes
+            // BEFORE dispatching client events in the same batch (prevents cross-client desync at 0 extra syscalls).
+            for i in 0u64..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw >= TOKEN_UPSTREAM_FD_BASE {
+                    let ufd = (ev.token.raw - TOKEN_UPSTREAM_FD_BASE).to_i32()
+                    if get_up_fd_owner(eng, ufd) < 0i64 {
+                        let _ = eng.idle_pool.evict_fd(mut poll, ufd)
+                    }
+                }
+            }
+            // Pass 2: dispatch listeners, active upstream sockets, health probes, and client sockets.
             for i in 0u64..ready.len() {
                 let ev = ready[i]
                 if ev.token.raw == TOKEN_LISTENER {
@@ -2297,6 +2459,21 @@ pub fn Engine.serve_full(
                 } else if ev.token.raw == TOKEN_ADMIN_LISTENER {
                     if !draining && raw_admin >= 0i32 {
                         accept_admin(mut eng, mut poll, raw_admin, tick_now)
+                    }
+                } else if ev.token.raw >= TOKEN_UPSTREAM_FD_BASE {
+                    let ufd = (ev.token.raw - TOKEN_UPSTREAM_FD_BASE).to_i32()
+                    let owner = get_up_fd_owner(eng, ufd)
+                    if owner >= 0i64 {
+                        on_slot_event(
+                            mut eng,
+                            mut poll,
+                            owner.to_u64(),
+                            true,
+                            ev.readable,
+                            ev.writable,
+                            ev.hangup || ev.error,
+                            tick_now,
+                        )
                     }
                 } else if ev.token.raw >= TOKEN_HC_BASE {
                     let hc_idx = ev.token.raw - TOKEN_HC_BASE
@@ -2311,12 +2488,11 @@ pub fn Engine.serve_full(
                     )
                 } else if ev.token.raw >= 4u64 {
                     let s = (ev.token.raw / 2u64) - 2u64
-                    let is_up = (ev.token.raw & 1u64) == 1u64
                     on_slot_event(
                         mut eng,
                         mut poll,
                         s,
-                        is_up,
+                        false,
                         ev.readable,
                         ev.writable,
                         ev.hangup || ev.error,
@@ -2325,7 +2501,10 @@ pub fn Engine.serve_full(
                 }
             }
         }
-        sweep_timeouts(mut eng, mut poll, now_ms())
+        if tick_now >= next_sweep_ms {
+            sweep_timeouts(mut eng, mut poll, tick_now)
+            next_sweep_ms = tick_now + SWEEP_INTERVAL_MS
+        }
         if !eng.pending_logs.is_empty() {
             let batch = move eng.pending_logs
             eng.pending_logs = []
