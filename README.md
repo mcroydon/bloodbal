@@ -41,9 +41,10 @@ A strict, pure-Blood HTTP/1.1 reverse proxy and internal reproxy in the spirit o
 
 ## Quickstart
 
-Build the standalone binary (`~2.3 MiB` with `--opt 3 --lto thin`, zero crypto dependencies):
+Fetch locked dependencies and build the standalone binary (`~2.3 MiB` with `--opt 3 --lto thin`, zero crypto dependencies):
 
 ```sh
+blood pkg fetch
 blood build bloodbal.main --opt 3 --lto thin -o target/bloodbal
 ```
 
@@ -104,6 +105,7 @@ Reproduce with `blood bench` and `python3 bench/bench_proxy.py ./target/bloodbal
 ## Development & Conformance
 
 ```sh
+blood pkg fetch
 blood test --seeds 512
 blood test
 blood check

@@ -36,6 +36,9 @@ jobs:
       - name: Verify toolchain version
         run: blood --version
 
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
       - name: Typecheck workspace
         run: blood check
 

@@ -61,6 +61,7 @@ jobs:
             echo "=== Updating toolchain pin $CURRENT -> $LATEST ==="
             BLOOD_TOOLCHAIN="$LATEST" blood toolchain use "$LATEST"
             BLOOD_TOOLCHAIN="$LATEST" blood pkg update
+            BLOOD_TOOLCHAIN="$LATEST" blood pkg fetch
             sed -i "s/$CURRENT/$LATEST/g" SECURITY.md
 
             echo "=== blood check ==="
