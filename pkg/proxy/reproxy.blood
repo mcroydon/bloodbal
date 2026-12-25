@@ -104,6 +104,16 @@ priv fn is_host_allowlisted(policy: ReproxyPolicy, host_lower: str, port: u16) -
 
 /// Evaluates an `X-Reproxy-URL` directive strictly against `policy` (SSRF defense).
 priv fn eval_reproxy_url(policy: ReproxyPolicy, raw_url: [u8]) -> ReproxyDecision {
+    if raw_url.is_empty() {
+        return .Denied { reason: .InvalidUrl }
+    }
+    // Reject whitespace, CTL, NUL, or `#` fragment in raw URL before parsing (prevents WHATWG tab stripping / space injection).
+    for i in 0u64..raw_url.len() {
+        let b = raw_url[i]
+        if !h1.is_vchar(b) || b == '#' {
+            return .Denied { reason: .InvalidUrl }
+        }
+    }
     let url_str = try { std.bytes.to_str(raw_url)? } catch {
         std.Malformed { .. } => return .Denied { reason: .InvalidUrl },
     }
@@ -137,6 +147,7 @@ priv fn eval_reproxy_url(policy: ReproxyPolicy, raw_url: [u8]) -> ReproxyDecisio
             // IP literal: MUST match explicit allowed_cidrs or exact allowed_hosts entry.
             (policy.allowed_cidrs.longest_prefix_view(ip) is .Some(_))
                 || is_host_allowlisted(policy, host_lower, port)
+                || is_host_allowlisted(policy, ip_candidate, port)
         }
         .Err(_) => {
             // Hostname: MUST be explicitly in allowed_hosts.
@@ -147,13 +158,26 @@ priv fn eval_reproxy_url(policy: ReproxyPolicy, raw_url: [u8]) -> ReproxyDecisio
         return .Denied { reason: .TargetNotAllowed }
     }
 
-    let path = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
+    let path = if parsed.path.is_empty() {
+        "/"
+    } else if parsed.path.byte(0) != '/' {
+        return .Denied { reason: .InvalidUrl }
+    } else {
+        parsed.path.clone()
+    }
     let pq = match parsed.query {
         .Some(q) => "$path?$q"
         .None => move path
     }
+    // Reject any whitespace, CTL, NUL, or `#` fragment to prevent request-line injection.
+    for i in 0u64..pq.len() {
+        let b = pq.byte(i)
+        if !h1.is_vchar(b) || b == '#' {
+            return .Denied { reason: .InvalidUrl }
+        }
+    }
     .Url {
-        host: move host_lower,
+        host: move ip_candidate,
         port,
         path_and_query: move pq,
     }

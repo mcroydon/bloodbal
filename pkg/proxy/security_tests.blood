@@ -83,6 +83,25 @@ test "reproxy: X-Reproxy-URL allows explicit internal host/CIDR and blocks SSRF,
     assert evaluate_reproxy(pol, h_https.headers, w_https, true, 0u32) == .Denied { reason: .InvalidUrl }
     let (w_ui, h_ui) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://admin:pass@blobs.internal/x\r\nContent-Length: 0\r\n\r\n")
     assert evaluate_reproxy(pol, h_ui.headers, w_ui, true, 0u32) == .Denied { reason: .InvalidUrl }
+
+    // Rejected: whitespace / request-line injection in X-Reproxy-URL path or query
+    let (w_sp, h_sp) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://storage.internal:9000/a HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_sp.headers, w_sp, true, 0u32) == .Denied { reason: .InvalidUrl }
+    let (w_tab, h_tab) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://storage.internal:9000/a?x=1\tbad\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_tab.headers, w_tab, true, 0u32) == .Denied { reason: .InvalidUrl }
+
+    // Allowed IPv6 literal returns unbracketed IP for IpAddr.parse
+    let v6_pol = ReproxyPolicy.from_config(ReproxyConfig {
+        max_hops: 2u32,
+        allowed_hosts: ["[::1]:9000"],
+        allowed_cidrs: [],
+        mounts: [],
+    })?
+    let (w_v6ok, h_v6ok) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://[::1]:9000/v6obj\r\nContent-Length: 0\r\n\r\n")
+    assert match evaluate_reproxy(v6_pol, h_v6ok.headers, w_v6ok, true, 0u32) {
+        .Url { host, port, path_and_query } => host == "::1" && port == 9000u16 && path_and_query == "/v6obj"
+        _ => false
+    }
 }
 
 test "reproxy: X-Reproxy-File and X-Accel-Redirect enforce mount roots and reject path traversal" {

@@ -621,7 +621,13 @@ priv fn build_upstream_request(mut eng: Engine, s: u64) {
         eng.slots[s].u_tx.push_str("GET ")
         eng.slots[s].u_tx.push_str(eng.slots[s].reproxy_target)
         eng.slots[s].u_tx.push_str(" HTTP/1.1\r\nHost: ")
-        eng.slots[s].u_tx.push_str(eng.slots[s].reproxy_host)
+        if eng.slots[s].reproxy_host.contains(":") {
+            eng.slots[s].u_tx.push_byte('[')
+            eng.slots[s].u_tx.push_str(eng.slots[s].reproxy_host)
+            eng.slots[s].u_tx.push_byte(']')
+        } else {
+            eng.slots[s].u_tx.push_str(eng.slots[s].reproxy_host)
+        }
         if eng.slots[s].reproxy_port != 80u16 {
             eng.slots[s].u_tx.push_byte(':')
             eng.slots[s].u_tx.push_u64(eng.slots[s].reproxy_port.to_u64())
@@ -718,6 +724,14 @@ priv fn start_upstream_attempt(
             }
         }
         let target_addr = std.sys.SocketAddr.from_ip(ip, eng.slots[s].reproxy_port)
+        // Unconditionally refuse reproxying into bloodbal's own loopback admin control plane.
+        if eng.config.admin is .Some(.Tcp { addr: admin_addr }) {
+            if target_addr == admin_addr {
+                fail_client(mut eng, mut poll, s, 502u16, "reproxy target denied\n", now)
+                return
+            }
+        }
+        eng.stats.reproxy_urls_served = eng.stats.reproxy_urls_served + 1u64
         let started = try std.sys.Net.connect_start(target_addr)
         match move started {
             .Ok(.Connected { fd }) => {
@@ -1497,7 +1511,6 @@ priv fn try_parse_response(
                     eng.slots[s].reproxy_port = port
                     eng.slots[s].reproxy_target = move path_and_query
                     eng.slots[s].reproxy_kind = "url"
-                    eng.stats.reproxy_urls_served = eng.stats.reproxy_urls_served + 1u64
                     start_upstream_attempt(mut eng, mut poll, s, .None, now)
                     return
                 }

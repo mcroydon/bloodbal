@@ -72,19 +72,13 @@ pub fn open_reproxy_file(
         return .ErrorResponse { response: move err_buf }
     }
 
-    // 2. Open target file cleanly (no symlink follow on final component; fallback to Read for MemFs).
-    let fd_res = try std.sys.Fs.open(canon_file, .ReadNonBlockNoFollow)
-    let file_fd = match move fd_res {
-        .Ok(f) => move f
-        .Err(_) => {
-            try { std.sys.Fs.open(canon_file, .Read)? } catch {
-                std.sys.IoError { kind, .. } => {
-                    let status: u16 = if kind is .NotFound { 404u16 } else { 502u16 }
-                    let err_buf = std.bytes.Bytes.new()
-                    h1.write_error_response(mut err_buf, status, "reproxy open failed\n", !keep_alive)
-                    return .ErrorResponse { response: move err_buf }
-                }
-            }
+    // 2. Open target file strictly with O_NONBLOCK | O_NOFOLLOW (never fall back to symlink-following Read).
+    let file_fd = try { std.sys.Fs.open(canon_file, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let status: u16 = if kind is .NotFound { 404u16 } else { 403u16 }
+            let err_buf = std.bytes.Bytes.new()
+            h1.write_error_response(mut err_buf, status, "reproxy open denied\n", !keep_alive)
+            return .ErrorResponse { response: move err_buf }
         }
     }
 

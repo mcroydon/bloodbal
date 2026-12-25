@@ -321,11 +321,11 @@ test "end-to-end Perlbal X-Reproxy-File: sendfile 200, Range 206, 416, and mount
     }
 }
 
-/// Mock app server returning X-Reproxy-URL (allowlisted internal storage vs SSRF metadata).
-priv fn run_reproxy_url_app(raw_listener: i32, storage_port: u16) needs { std.sys.Net } {
+/// Mock app server returning X-Reproxy-URL (allowlisted internal storage, admin SSRF, and metadata SSRF).
+priv fn run_reproxy_url_app(raw_listener: i32, storage_port: u16, admin_port: u16) needs { std.sys.Net } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
-    for _ in 0u64..2u64 {
+    for _ in 0u64..3u64 {
         let accepted = try std.sys.Net.accept(listener)
         let .Ok(conn) = move accepted else { break }
         let buf = std.bytes.Bytes.new()
@@ -334,6 +334,8 @@ priv fn run_reproxy_url_app(raw_listener: i32, storage_port: u16) needs { std.sy
             let target = std.bytes.to_str(head.target.slice(wire)) ?? ""
             let resp = if target == "/ssrf" {
                 "HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else if target == "/ssrf-admin" {
+                "HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://127.0.0.1:$admin_port/status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             } else {
                 "HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://127.0.0.1:$storage_port/blob/42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             }
@@ -369,28 +371,33 @@ test "end-to-end Perlbal X-Reproxy-URL fetches allowlisted internal storage and 
         let (app_port, app_raw) = bind_ephemeral()?
         let (store_port, store_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
+        let (admin_port, admin_raw) = bind_ephemeral()?
 
-        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"app\"\nallow_reproxy = true\nbackends = [\"127.0.0.1:$app_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n[reproxy]\nmax_hops = 2\nallowed_hosts = [\"127.0.0.1:$store_port\"]\n"
+        // Allowlist portless 127.0.0.1 to verify bloodbal still blocks reproxying into its own admin port!
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\nadmin = \"127.0.0.1:$admin_port\"\n[[pools]]\nname = \"app\"\nallow_reproxy = true\nbackends = [\"127.0.0.1:$app_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n[reproxy]\nmax_hops = 2\nallowed_hosts = [\"127.0.0.1\"]\n"
         let stop = std.sync.Atomic.new(false)
 
-        let (r1, r2, stats) = scope {
-            let t_app = fork { run_reproxy_url_app(app_raw, store_port) }
+        let (r1, r2, r3, stats) = scope {
+            let t_app = fork { run_reproxy_url_app(app_raw, store_port, admin_port) }
             let t_store = fork { run_storage_node(store_raw) }
-            let t_proxy = fork { run_proxy_raw(toml_cfg, proxy_raw, stop)? }
+            let t_proxy = fork { run_proxy_with_admin_raw(toml_cfg, proxy_raw, admin_raw, stop)? }
 
             let a1 = roundtrip_close(proxy_port, "GET /download HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             let a2 = roundtrip_close(proxy_port, "GET /ssrf HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            let a3 = roundtrip_close(proxy_port, "GET /ssrf-admin HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
 
             stop.store(true, .Release)
             let _ = std.tasks.Task.join_ok(move t_app)
             let _ = std.tasks.Task.join_ok(move t_store)
             let st = std.tasks.Task.join(move t_proxy)
-            (move a1, move a2, move st)
+            (move a1, move a2, move a3, move st)
         }
 
         assert r1.contains("HTTP/1.1 200 OK")
         assert r1.ends_with("\r\n\r\nstored:/blob/42")
         assert r2.contains("HTTP/1.1 502 Bad Gateway")
+        assert r3.contains("HTTP/1.1 502 Bad Gateway")
+        assert !r3.contains("bloodbal-poll-h1")
 
         let st = stats?
         assert st.reproxy_urls_served == 1u64
