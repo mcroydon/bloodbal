@@ -46,8 +46,25 @@ pub fn close_raw_file(fd: i32) needs { std.sys.Fs } {
     }
 }
 
-/// Takes the freshest (LIFO) non-expired idle FD for `(pool_idx, backend_idx)`.
-/// Expired connections encountered during the scan are evicted and closed immediately.
+/// Probes a pooled non-blocking socket to verify it has neither EOF nor unsolicited unread bytes.
+/// Returns `true` only when a 1-byte non-blocking read returns `WouldBlock`.
+priv fn is_idle_fd_clean(fd: i32) -> bool needs { std.sys.Net } {
+    if fd < 0i32 {
+        return false
+    }
+    let f = std.os.from_raw(fd)
+    let probe = std.bytes.Bytes.with_capacity(1u64)
+    let clean = match try std.sys.Net.recv_upto(f, mut probe, 1u64) {
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => true
+        _ => false
+    }
+    let _ = std.os.into_raw(move f)
+    clean
+}
+
+/// Takes the freshest (LIFO) non-expired, clean idle FD for `(pool_idx, backend_idx)`.
+/// Expired, closed, or desynced (unsolicited readable bytes) sockets encountered during
+/// the scan are evicted and closed immediately to prevent cross-client response poisoning.
 pub fn IdlePool.take(
     mut p: IdlePool,
     pool_idx: u32,
@@ -82,6 +99,11 @@ pub fn IdlePool.take(
                 p.entries[pos] = p.entries[last]
             }
             p.entries.truncate(last)
+            if !is_idle_fd_clean(e.fd) {
+                close_raw_net(e.fd)
+                p.evicted = p.evicted + 1u64
+                continue(pos)
+            }
             p.hits = p.hits + 1u64
             break .Some(e.fd)
         }

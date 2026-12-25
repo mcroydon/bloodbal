@@ -351,6 +351,7 @@ priv struct HeaderScanState {
     conn_close: bool
     conn_keep_alive: bool
     conn_upgrade: bool
+    has_upgrade_header: bool
     expects_continue: bool
     head_end: u64
 }
@@ -370,6 +371,7 @@ priv fn parse_headers(buf: [u8], start: u64, limits: Limits, is_request: bool) -
     let conn_close = false
     let conn_keep_alive = false
     let conn_upgrade = false
+    let has_upgrade_header = false
     let expects_continue = false
 
     loop (pos: u64 = start) {
@@ -389,6 +391,7 @@ priv fn parse_headers(buf: [u8], start: u64, limits: Limits, is_request: bool) -
                             conn_close,
                             conn_keep_alive,
                             conn_upgrade,
+                            has_upgrade_header,
                             expects_continue,
                             head_end: next,
                         }
@@ -479,6 +482,10 @@ priv fn parse_headers(buf: [u8], start: u64, limits: Limits, is_request: bool) -
                     }
                     if header_has_token(val_bytes, "upgrade") {
                         conn_upgrade = true
+                    }
+                } else if eq_ignore_ascii_case_str(name_bytes, "upgrade") {
+                    if !val_bytes.is_empty() {
+                        has_upgrade_header = true
                     }
                 } else if is_request && eq_ignore_ascii_case_str(name_bytes, "expect") {
                     if eq_ignore_ascii_case_str(val_bytes, "100-continue") {
@@ -623,7 +630,7 @@ pub fn parse_request_head(buf: [u8], limits: Limits) -> RequestParse {
             framing,
             keep_alive,
             expects_continue: version == .Http11 && st.expects_continue,
-            has_upgrade: st.conn_upgrade,
+            has_upgrade: st.conn_upgrade && st.has_upgrade_header,
             head_len: st.head_end,
         }
     }

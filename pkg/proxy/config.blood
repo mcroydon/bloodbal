@@ -109,6 +109,7 @@ pub struct LimitsConfig {
     pub header_timeout_ms: u64 = 10_000u64
     pub body_timeout_ms: u64 = 30_000u64
     pub idle_timeout_ms: u64 = 60_000u64
+    pub tunnel_idle_timeout_ms: u64 = 300_000u64
     pub upstream_connect_timeout_ms: u64 = 3_000u64
     pub upstream_header_timeout_ms: u64 = 30_000u64
 }
@@ -567,6 +568,7 @@ pub fn Config.from_toml(text: str) -> Config fails { ConfigError } {
             header_timeout_ms: toml_u64_or(lt, "header_timeout_ms", 10_000u64)?,
             body_timeout_ms: toml_u64_or(lt, "body_timeout_ms", 30_000u64)?,
             idle_timeout_ms: toml_u64_or(lt, "idle_timeout_ms", 60_000u64)?,
+            tunnel_idle_timeout_ms: toml_u64_or(lt, "tunnel_idle_timeout_ms", 300_000u64)?,
             upstream_connect_timeout_ms: toml_u64_or(lt, "upstream_connect_timeout_ms", 3_000u64)?,
             upstream_header_timeout_ms: toml_u64_or(lt, "upstream_header_timeout_ms", 30_000u64)?,
         }

@@ -251,6 +251,18 @@ test "RFC 9110 §10.1.1 Expect, RFC 9112 §6.1 HTTP/1.0 TE, and §3.2.2 absolute
         }
         _ => false
     }
+
+    // RFC 9110 §7.8: Connection: upgrade without an Upgrade header must not trigger tunnel mode
+    let no_up = sec_bytes("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\n\r\n")
+    assert match parse_request_head(no_up, lim) {
+        .Complete { head } => !head.has_upgrade
+        _ => false
+    }
+    let with_up = sec_bytes("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n")
+    assert match parse_request_head(with_up, lim) {
+        .Complete { head } => head.has_upgrade
+        _ => false
+    }
 }
 
 test "fuzz: arbitrary wire bytes never trap request, response, or chunk parsers" (seed: u64, mut random: std.Tape) {

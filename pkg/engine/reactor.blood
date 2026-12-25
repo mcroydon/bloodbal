@@ -1341,8 +1341,10 @@ priv fn advance_resp_body(
     }
 
     if body_done {
+        // Never return an upstream socket to IdlePool if unread trailing bytes remain in u_rx (anti-desync).
+        let can_pool = eng.slots[s].resp_keep_alive && eng.slots[s].u_rx.is_empty()
         if eng.slots[s].c_tx.is_empty() {
-            finish_exchange(mut eng, mut poll, s, eng.slots[s].resp_keep_alive, now)
+            finish_exchange(mut eng, mut poll, s, can_pool, now)
         } else {
             // Upstream finished cleanly; release/pool upstream now and finish flushing client.
             if !eng.slots[s].is_reproxy_url && eng.slots[s].upstream_fd >= 0i32 && eng.slots[s].upstream_gen == eng.config_gen {
@@ -1352,7 +1354,7 @@ priv fn advance_resp_body(
                     eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
                 }
             }
-            release_slot_resources(mut eng, mut poll, s, eng.slots[s].resp_keep_alive, now)
+            release_slot_resources(mut eng, mut poll, s, can_pool, now)
             eng.slots[s].resp_relay = .None
             if !eng.slots[s].req_keep_alive {
                 eng.slots[s].phase = .FlushAndClose
@@ -1459,7 +1461,8 @@ priv fn try_parse_response(
                 }
                 .File { mount_root, relative_path: _, full_path } => {
                     // Release/pool the app worker socket immediately — Perlbal's flagship win!
-                    let can_pool = head.keep_alive && (head.framing == .None || head.framing == .ContentLength { len: 0u64 })
+                    let no_extra = eng.slots[s].u_rx.len() == head.head_len
+                    let can_pool = head.keep_alive && no_extra && (head.framing == .None || head.framing == .ContentLength { len: 0u64 })
                     if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
                         let elapsed_ns = std.sys.Clock.now() - eng.slots[s].req_start_ns
                         eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
@@ -1506,7 +1509,8 @@ priv fn try_parse_response(
                     return
                 }
                 .Url { host, port, path_and_query } => {
-                    let can_pool = head.keep_alive && (head.framing == .None || head.framing == .ContentLength { len: 0u64 })
+                    let no_extra = eng.slots[s].u_rx.len() == head.head_len
+                    let can_pool = head.keep_alive && no_extra && (head.framing == .None || head.framing == .ContentLength { len: 0u64 })
                     if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
                         let elapsed_ns = std.sys.Clock.now() - eng.slots[s].req_start_ns
                         eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
@@ -1526,7 +1530,12 @@ priv fn try_parse_response(
             }
 
             // 2. Blind `101 Switching Protocols` Upgrade splice (zero crypto!).
-            if head.is_upgrade && eng.slots[s].req_has_upgrade {
+            if head.is_upgrade {
+                if !eng.slots[s].req_has_upgrade {
+                    // Reject unsolicited upstream 101 Switching Protocols instead of forwarding it as keep-alive.
+                    handle_upstream_failure(mut eng, mut poll, s, .BadResponse, now)
+                    return
+                }
                 let extra: Vec<h1.OwnedHeader> = [
                     h1.OwnedHeader.new("Via", h1.format_via_hop(head.version, eng.config.pseudonym))
                 ]
@@ -1561,6 +1570,7 @@ priv fn try_parse_response(
                 eng.slots[s].client_eof = false
                 eng.slots[s].upstream_eof = false
                 eng.slots[s].phase = .Tunnel
+                eng.slots[s].deadline_ms = now + eng.config.limits.tunnel_idle_timeout_ms
                 eng.slots[s].resp_status = 101u16
                 emit_access_log(mut eng, s, 101u16, 0u64)
                 eng.stats.upgrades_tunneled = eng.stats.upgrades_tunneled + 1u64
@@ -1673,7 +1683,9 @@ priv fn drive_tunnel(
     if !is_upstream {
         if readable && eng.slots[s].u_tx.len() < BACKPRESSURE_WATERMARK {
             match recv_some(eng.slots[s].client_fd, mut eng.slots[s].u_tx, IO_CHUNK_BYTES) {
-                .Moved { bytes: _ } => ()
+                .Moved { bytes: _ } => {
+                    eng.slots[s].deadline_ms = now + eng.config.limits.tunnel_idle_timeout_ms
+                }
                 .Blocked => ()
                 .Ended => eng.slots[s].client_eof = true
                 .Failed => {
@@ -1697,7 +1709,9 @@ priv fn drive_tunnel(
     } else {
         if readable && eng.slots[s].c_tx.len() < BACKPRESSURE_WATERMARK {
             match recv_some(eng.slots[s].upstream_fd, mut eng.slots[s].c_tx, IO_CHUNK_BYTES) {
-                .Moved { bytes: _ } => ()
+                .Moved { bytes: _ } => {
+                    eng.slots[s].deadline_ms = now + eng.config.limits.tunnel_idle_timeout_ms
+                }
                 .Blocked => ()
                 .Ended => eng.slots[s].upstream_eof = true
                 .Failed => {
@@ -2058,7 +2072,7 @@ priv fn accept_admin(
 priv fn sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     for s in 0u64..eng.slots.len() {
         let phase = eng.slots[s].phase
-        if phase == .Free || phase == .Tunnel {
+        if phase == .Free {
             continue
         }
         if eng.slots[s].deadline_ms > 0u64 && now >= eng.slots[s].deadline_ms {
