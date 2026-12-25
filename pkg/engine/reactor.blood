@@ -77,6 +77,7 @@ priv struct ConnSlot {
     req_range_hdr: str
     req_fwd_headers: Vec<h1.OwnedHeader>
     req_body: std.bytes.Bytes
+    req_spool: ReqSpool
     req_chunk_dec: h1.ChunkDecoder
     req_body_remaining: u64
 
@@ -133,6 +134,7 @@ priv fn ConnSlot.empty() -> ConnSlot {
         req_range_hdr: "",
         req_fwd_headers: [],
         req_body: std.bytes.Bytes.new(),
+        req_spool: spool_empty(),
         req_chunk_dec: h1.ChunkDecoder.new(h1.Limits.default()),
         req_body_remaining: 0u64,
         pool_idx: 0u32,
@@ -174,6 +176,7 @@ pub struct Engine {
     pub idle_pool: IdlePool
     pub stats: Stats
     priv config_gen: u64
+    priv spool_seq: u64
     priv health_gen: u64
     priv health_probes: Vec<HealthProbe>
     priv slots: Vec<ConnSlot>
@@ -202,6 +205,7 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
         idle_pool: IdlePool.new(),
         stats: Stats {},
         config_gen: 1u64,
+        spool_seq: 0u64,
         health_gen: 0u64,
         health_probes: [],
         slots: [],
@@ -441,6 +445,7 @@ priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) 
     eng.slots[s].u_rx.clear()
     eng.slots[s].u_tx.clear()
     eng.slots[s].req_body.clear()
+    spool_close(mut eng.slots[s].req_spool)
     eng.slots[s].req_fwd_headers.clear()
     let was_admin = eng.slots[s].is_admin
     eng.slots[s].is_admin = false
@@ -452,6 +457,7 @@ priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) 
 
 /// Transitions slot `s` to flush a plain-text HTTP error response and close.
 priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, s: u64, status: u16, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    spool_close(mut eng.slots[s].req_spool)
     release_slot_resources(mut eng, mut poll, s, false, now)
     eng.stats.requests_failed = eng.stats.requests_failed + 1u64
     eng.slots[s].c_tx.clear()
@@ -482,10 +488,11 @@ priv fn fail_method_not_allowed(mut eng: Engine, mut poll: std.sys.Poller, s: u6
 }
 
 /// Resets per-exchange state on a persistent HTTP/1.1 client connection for the next request.
-priv fn reset_for_next_request(mut eng: Engine, s: u64, now: u64) {
+priv fn reset_for_next_request(mut eng: Engine, s: u64, now: u64) needs { std.sys.Fs } {
     eng.slots[s].u_rx.clear()
     eng.slots[s].u_tx.clear()
     eng.slots[s].req_body.clear()
+    spool_close(mut eng.slots[s].req_spool)
     eng.slots[s].req_fwd_headers.clear()
     eng.slots[s].req_range_hdr = ""
     eng.slots[s].reproxy_hops = 0u32
@@ -533,8 +540,9 @@ priv fn sync_interests(mut eng: Engine, mut poll: std.sys.Poller, s: u64) needs 
             .Tunnel => !eng.slots[s].upstream_eof && eng.slots[s].c_tx.len() < BACKPRESSURE_WATERMARK
             _ => false
         }
+        let has_spool_left = eng.slots[s].req_spool.active && eng.slots[s].req_spool.send_offset < eng.slots[s].req_spool.len
         let want_u_write = phase == .ConnectUpstream
-            || (phase == .SendUpstream && !eng.slots[s].u_tx.is_empty())
+            || (phase == .SendUpstream && (!eng.slots[s].u_tx.is_empty() || has_spool_left))
             || (phase == .Tunnel && !eng.slots[s].u_tx.is_empty())
 
         if want_u_read && want_u_write {
@@ -608,7 +616,11 @@ priv fn build_upstream_request(mut eng: Engine, s: u64) {
         }
     }
 
-    let body_len = eng.slots[s].req_body.len()
+    let body_len = if eng.slots[s].req_spool.active {
+        eng.slots[s].req_spool.len
+    } else {
+        eng.slots[s].req_body.len()
+    }
     if body_len > 0u64 || eng.slots[s].req_framing != .None {
         eng.slots[s].u_tx.push_str("Content-Length: ")
         eng.slots[s].u_tx.push_u64(body_len)
@@ -620,7 +632,9 @@ priv fn build_upstream_request(mut eng: Engine, s: u64) {
         eng.slots[s].u_tx.push_str("Connection: keep-alive\r\n")
     }
     eng.slots[s].u_tx.push_str("\r\n")
-    if body_len > 0u64 {
+    if eng.slots[s].req_spool.active {
+        eng.slots[s].req_spool.send_offset = 0u64
+    } else if body_len > 0u64 {
         eng.slots[s].u_tx.push_bytes(eng.slots[s].req_body.view_of())
     }
 }
@@ -795,30 +809,86 @@ priv fn handle_upstream_failure(
     }
 }
 
-/// Flushes `u_tx` to `upstream_fd`, advancing to `ReadRespHead` once completely written.
+/// Flushes `u_tx` (and any disk-spooled body) to `upstream_fd`, advancing to `ReadRespHead` once complete.
 priv fn drive_send_upstream(
     mut eng: Engine,
     mut poll: std.sys.Poller,
     s: u64,
     now: u64,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
-    let st = flush_buf(eng.slots[s].upstream_fd, mut eng.slots[s].u_tx)
-    match st {
-        .Moved { bytes: _ } => {
-            if eng.slots[s].u_tx.is_empty() {
-                eng.slots[s].phase = .ReadRespHead
-                eng.slots[s].deadline_ms = now + eng.config.limits.upstream_header_timeout_ms
+    if !eng.slots[s].u_tx.is_empty() {
+        let st = flush_buf(eng.slots[s].upstream_fd, mut eng.slots[s].u_tx)
+        match st {
+            .Moved { bytes: _ } => {
+                if !eng.slots[s].u_tx.is_empty() {
+                    return
+                }
+            }
+            .Blocked => return
+            .Ended | .Failed => {
+                let err: proxy.UpstreamError = if eng.slots[s].reused_conn { .StaleConnection } else { .ConnectFailed }
+                handle_upstream_failure(mut eng, mut poll, s, err, now)
+                return
             }
         }
-        .Blocked => ()
-        .Ended | .Failed => {
-            let err: proxy.UpstreamError = if eng.slots[s].reused_conn { .StaleConnection } else { .ConnectFailed }
-            handle_upstream_failure(mut eng, mut poll, s, err, now)
+    }
+
+    if eng.slots[s].req_spool.active {
+        loop {
+            if eng.slots[s].req_spool.send_offset >= eng.slots[s].req_spool.len {
+                break
+            }
+            match spool_send_step(mut eng.slots[s].req_spool, eng.slots[s].upstream_fd) {
+                .Moved { bytes: _ } => continue
+                .Blocked => return
+                .Ended => break
+                .Failed => {
+                    let err: proxy.UpstreamError = if eng.slots[s].reused_conn { .StaleConnection } else { .ConnectFailed }
+                    handle_upstream_failure(mut eng, mut poll, s, err, now)
+                    return
+                }
+            }
         }
+    }
+
+    eng.slots[s].phase = .ReadRespHead
+    eng.slots[s].deadline_ms = now + eng.config.limits.upstream_header_timeout_ms
+}
+
+/// Current accumulated request body length (in-memory or disk-spooled).
+priv fn req_body_len(slot: ConnSlot) -> u64 {
+    if slot.req_spool.active { slot.req_spool.len } else { slot.req_body.len() }
+}
+
+/// Appends `chunk` to slot `s`'s request body, spilling to disk when crossing `buffer_threshold_bytes`.
+priv fn push_req_body_bytes(mut eng: Engine, s: u64, chunk: [u8]) -> bool needs { std.sys.Fs } {
+    if chunk.is_empty() {
+        return true
+    }
+    if eng.slots[s].req_spool.active {
+        return spool_append(mut eng.slots[s].req_spool, chunk)
+    }
+    let next_len = eng.slots[s].req_body.len() + chunk.len()
+    let threshold = eng.config.limits.buffer_threshold_bytes
+    if threshold > 0u64 && next_len > threshold {
+        eng.spool_seq = eng.spool_seq + 1u64
+        let spilled = spool_open_and_spill(eng.spool_seq, eng.slots[s].req_body.view_of(), chunk)
+        match move spilled {
+            .Some(sp) => {
+                eng.slots[s].req_body.clear()
+                eng.slots[s].req_spool = move sp
+                eng.stats.req_bodies_spooled = eng.stats.req_bodies_spooled + 1u64
+                true
+            }
+            .None => false
+        }
+    } else {
+        eng.slots[s].req_body.push_bytes(chunk)
+        true
     }
 }
 
-/// Advances client request body buffering (Perlbal slow-client shielding).
+/// Advances client request body buffering (Perlbal slow-client shielding with disk spooling).
 priv fn advance_req_body(
     mut eng: Engine,
     mut poll: std.sys.Poller,
@@ -835,12 +905,17 @@ priv fn advance_req_body(
             let need = eng.slots[s].req_body_remaining
             let take = if avail < need { avail } else { need }
             if take > 0u64 {
-                if eng.slots[s].req_body.len() + take > max_body {
+                if req_body_len(eng.slots[s]) + take > max_body {
                     fail_client(mut eng, mut poll, s, 413u16, "request body too large\n", now)
                     return
                 }
-                eng.slots[s].req_body.push_bytes(eng.slots[s].c_rx.view_of()[0..take])
+                let chunk = std.bytes.Bytes.with_capacity(take)
+                chunk.push_bytes(eng.slots[s].c_rx.view_of()[0..take])
                 eng.slots[s].c_rx.consume(take)
+                if !push_req_body_bytes(mut eng, s, chunk.view_of()) {
+                    fail_client(mut eng, mut poll, s, 500u16, "request body spool failed\n", now)
+                    return
+                }
                 eng.slots[s].req_body_remaining = need - take
             }
             if eng.slots[s].req_body_remaining == 0u64 {
@@ -854,12 +929,17 @@ priv fn advance_req_body(
                 match step {
                     .Data { span, consumed } => {
                         let chunk_len = span.len()
-                        if eng.slots[s].req_body.len() + chunk_len > max_body {
+                        if req_body_len(eng.slots[s]) + chunk_len > max_body {
                             fail_client(mut eng, mut poll, s, 413u16, "chunked body too large\n", now)
                             return
                         }
-                        eng.slots[s].req_body.push_bytes(span.slice(slice))
+                        let chunk = std.bytes.Bytes.with_capacity(chunk_len)
+                        chunk.push_bytes(span.slice(slice))
                         eng.slots[s].c_rx.consume(consumed)
+                        if !push_req_body_bytes(mut eng, s, chunk.view_of()) {
+                            fail_client(mut eng, mut poll, s, 500u16, "chunked body spool failed\n", now)
+                            return
+                        }
                         continue
                     }
                     .Progress { consumed } => {
@@ -1084,6 +1164,7 @@ priv fn finish_exchange(
         }
     }
     release_slot_resources(mut eng, mut poll, s, pool_upstream, now)
+    spool_close(mut eng.slots[s].req_spool)
     eng.stats.requests_completed = eng.stats.requests_completed + 1u64
 
     if eng.slots[s].req_keep_alive {
@@ -2044,6 +2125,7 @@ pub fn Engine.serve_with_control(
         pool_misses: eng.stats.pool_misses,
         reloads_succeeded: eng.stats.reloads_succeeded,
         reloads_failed: eng.stats.reloads_failed,
+        req_bodies_spooled: eng.stats.req_bodies_spooled,
     }
 }
 

@@ -1,0 +1,131 @@
+/// Perlbal-style slow-client upload disk spooler (`pkg/engine`).
+///
+/// When a buffered request body exceeds `limits.buffer_threshold_bytes`, `ReqSpool`
+/// spills the payload into a private `0o600` `O_CREAT|O_EXCL` temporary file and unlinks
+/// it immediately so the OS reclaims disk space even on crash. The spooled body is then
+/// streamed to the upstream socket via `sendfile_step` (zero-copy with safe fallback).
+namespace engine
+
+/// Active per-slot disk spool state for large slow-client request bodies.
+priv struct ReqSpool {
+    active: bool
+    fd: i32
+    path: str
+    len: u64
+    send_offset: u64
+}
+
+priv fn spool_empty() -> ReqSpool {
+    ReqSpool {
+        active: false,
+        fd: -1i32,
+        path: "",
+        len: 0u64,
+        send_offset: 0u64,
+    }
+}
+
+/// Writes all bytes of `data` at file offset `offset` on `fd`.
+priv fn write_all_at(fd: i32, offset: u64, data: [u8]) -> bool needs { std.sys.Fs } {
+    let f = std.os.from_raw(fd)
+    let ok = loop (pos: u64 = 0u64) {
+        if pos >= data.len() {
+            break true
+        }
+        let step = try std.sys.Fs.write_at(f, offset + pos, data[pos..data.len()])
+        match step {
+            .Ok(n) if n > 0u64 => continue(pos + n)
+            _ => break false
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+/// Opens a private `0o600` temp spool file, unlinks it immediately, and writes `initial` + `extra`.
+priv fn spool_open_and_spill(
+    seq: u64,
+    initial: [u8],
+    extra: [u8],
+) -> Option<ReqSpool> needs { std.sys.Fs } {
+    let (pid, salt) = std.sys.Fs.temp_seed("bloodbal-spool")
+    let path = "/tmp/bloodbal-spool-$pid-$salt-$seq.tmp"
+    let os_path = std.path.OsPath.from_str(path)
+    let opened = try std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateNew, 384u32)
+    let .Ok(fd) = move opened else { return .None }
+    let raw_fd = std.os.into_raw(move fd)
+
+    // Unlink immediately on POSIX so the file disappears even on abrupt process exit.
+    let unlinked = (try std.sys.Fs.remove(path)).is_ok()
+    let keep_path = if unlinked { "" } else { move path }
+
+    let written: u64 = 0u64
+    if !initial.is_empty() {
+        if !write_all_at(raw_fd, 0u64, initial) {
+            close_raw_file(raw_fd)
+            if !keep_path.is_empty() { std.sys.Fs.remove(keep_path) ?? () }
+            return .None
+        }
+        written = initial.len()
+    }
+    if !extra.is_empty() {
+        if !write_all_at(raw_fd, written, extra) {
+            close_raw_file(raw_fd)
+            if !keep_path.is_empty() { std.sys.Fs.remove(keep_path) ?? () }
+            return .None
+        }
+        written = written + extra.len()
+    }
+    .Some(ReqSpool {
+        active: true,
+        fd: raw_fd,
+        path: move keep_path,
+        len: written,
+        send_offset: 0u64,
+    })
+}
+
+/// Appends `chunk` to an active disk spool file.
+priv fn spool_append(mut sp: ReqSpool, chunk: [u8]) -> bool needs { std.sys.Fs } {
+    if !sp.active || sp.fd < 0i32 {
+        return false
+    }
+    if chunk.is_empty() {
+        return true
+    }
+    if !write_all_at(sp.fd, sp.len, chunk) {
+        return false
+    }
+    sp.len = sp.len + chunk.len()
+    true
+}
+
+/// Streams spooled request bytes to `upstream_fd` via zero-copy `sendfile_step`.
+priv fn spool_send_step(mut sp: ReqSpool, upstream_fd: i32) -> IoStep needs { std.sys.Net, std.sys.Fs } {
+    if !sp.active || sp.send_offset >= sp.len {
+        return .Ended
+    }
+    let fs = FileStream {
+        fd: sp.fd,
+        offset: sp.send_offset,
+        remaining: sp.len - sp.send_offset,
+    }
+    let st = sendfile_step(upstream_fd, mut fs)
+    sp.send_offset = fs.offset
+    st
+}
+
+/// Closes the spool FD and removes any fallback path.
+priv fn spool_close(mut sp: ReqSpool) needs { std.sys.Fs } {
+    if sp.fd >= 0i32 {
+        close_raw_file(sp.fd)
+        sp.fd = -1i32
+    }
+    if !sp.path.is_empty() {
+        std.sys.Fs.remove(sp.path) ?? ()
+        sp.path = ""
+    }
+    sp.active = false
+    sp.len = 0u64
+    sp.send_offset = 0u64
+}

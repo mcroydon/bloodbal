@@ -23,6 +23,7 @@ pub struct Stats {
     pub pool_misses: u64 = 0u64
     pub reloads_succeeded: u64 = 0u64
     pub reloads_failed: u64 = 0u64
+    pub req_bodies_spooled: u64 = 0u64
 }
 
 /// Standalone pure-HTTP/1.1 `proxy.TransportMeta` layer (ADR-0001).

@@ -826,3 +826,73 @@ test "end-to-end active background HTTP health checks mark failing backend unhea
         assert st.requests_completed == 2u64
     }
 }
+
+priv fn run_body_echo_backend(raw_listener: i32, req_count: u64) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    for _ in 0u64..req_count {
+        let accepted = try std.sys.Net.accept(listener)
+        let .Ok(conn) = move accepted else { break }
+        let buf = std.bytes.Bytes.new()
+        let got = read_mock_req(conn, mut buf)
+        if got is .Some((_head, _raw, body)) {
+            let blen = body.len()
+            let first = if blen > 0u64 { body.view_of()[0].to_u64() } else { 0u64 }
+            let last = if blen > 0u64 { body.view_of()[blen - 1u64].to_u64() } else { 0u64 }
+            let summary = "len=$blen first=$first last=$last"
+            let resp = std.bytes.Bytes.new()
+            resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
+            resp.push_u64(summary.len())
+            resp.push_str("\r\nConnection: close\r\n\r\n")
+            resp.push_str(summary)
+            std.sys.Net.send(conn, resp.view_of()) ?? ()
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "end-to-end slow-client upload disk spooling streams large CL and chunked bodies via sendfile" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+        let (admin_port, admin_raw) = bind_ephemeral()?
+
+        // Set buffer_threshold_bytes = 256 so 2048-byte uploads spill to disk spool!
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\nadmin = \"127.0.0.1:$admin_port\"\n[[pools]]\nname = \"upload\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"upload\"\n[limits]\nbuffer_threshold_bytes = 256\nmax_body_bytes = 65536\n"
+        let stop = std.sync.Atomic.new(false)
+
+        // Build a 2048-byte payload starting with 'A' (65) and ending with 'Z' (90).
+        let payload = std.bytes.Bytes.with_capacity(2048u64)
+        payload.push_byte('A')
+        for _ in 0u64..2046u64 { payload.push_byte('x') }
+        payload.push_byte('Z')
+        let payload_str = payload.to_str() ?? ""
+
+        let cl_req = "POST /cl HTTP/1.1\r\nHost: a\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n$payload_str"
+        let ch_req = "POST /ch HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n800\r\n$payload_str\r\n0\r\n\r\n"
+
+        let (r_cl, r_ch, status_json, metrics_txt, stats) = scope {
+            let t_up = fork { run_body_echo_backend(up_raw, 2u64) }
+            let t_proxy = fork { run_proxy_with_admin_raw(toml_cfg, proxy_raw, admin_raw, stop)? }
+
+            let a = roundtrip_close(proxy_port, cl_req)
+            let b = roundtrip_close(proxy_port, ch_req)
+            let sj = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let mt = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let st = std.tasks.Task.join(move t_proxy)
+            (move a, move b, move sj, move mt, move st)
+        }
+
+        assert r_cl.ends_with("\r\n\r\nlen=2048 first=65 last=90")
+        assert r_ch.ends_with("\r\n\r\nlen=2048 first=65 last=90")
+        assert status_json.contains("\"req_bodies_spooled\":2")
+        assert metrics_txt.contains("bloodbal_req_bodies_spooled_total 2")
+
+        let st = stats?
+        assert st.requests_completed == 2u64
+        assert st.req_bodies_spooled == 2u64
+    }
+}

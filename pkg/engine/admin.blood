@@ -79,6 +79,8 @@ priv fn render_status_json(eng: Engine) -> std.bytes.Bytes {
     b.push_u64(eng.stats.reloads_succeeded)
     b.push_str(",\"reloads_failed\":")
     b.push_u64(eng.stats.reloads_failed)
+    b.push_str(",\"req_bodies_spooled\":")
+    b.push_u64(eng.stats.req_bodies_spooled)
     b.push_str("}\n")
     b
 }
@@ -175,6 +177,7 @@ pub fn render_prometheus_metrics(eng: Engine, now: u64) -> std.bytes.Bytes {
     push_prom_gauge(mut out, "bloodbal_pool_idle_connections", "Current idle upstream sockets in pool", eng.idle_pool.len())
     push_prom_counter(mut out, "bloodbal_config_reloads_succeeded_total", "Total successful SIGHUP configuration reloads", eng.stats.reloads_succeeded)
     push_prom_counter(mut out, "bloodbal_config_reloads_failed_total", "Total failed SIGHUP configuration reloads", eng.stats.reloads_failed)
+    push_prom_counter(mut out, "bloodbal_req_bodies_spooled_total", "Total slow-client request bodies spooled to disk", eng.stats.req_bodies_spooled)
 
     out.push_str("# HELP bloodbal_backend_active_conns Active connections per backend\n# TYPE bloodbal_backend_active_conns gauge\n")
     for pi in 0u64..eng.pools.len() {

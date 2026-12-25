@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - `ROADMAP.md`, `CHANGELOG.md`, and `.github/workflows/release.yml` for automated `macos-arm64` / `linux-x86_64` release binaries on `v*` tags.
 - **Active background health checks**: Non-blocking periodic HTTP (`health_check_path = "/healthz"`) and TCP (`health_check_path = "tcp"`) probes inside `Engine`'s `std.sys.Poll` loop with configurable intervals, timeouts, healthy/unhealthy thresholds, `/pools` + `/metrics` (`bloodbal_backend_healthy`) visibility, `SIGHUP` state preservation, and `UNHEALTHY` status in `--top`.
+- **Slow-client upload disk spooling**: Buffered request bodies (`Content-Length` or `Chunked`) exceeding `limits.buffer_threshold_bytes` spill to private `0o600` unlinked temp files and stream to upstreams via zero-copy `sendfile_step` (`req_bodies_spooled` exposed in `/status` and `/metrics`).
 
 ## [0.1.0] — 2026-12-25
 
