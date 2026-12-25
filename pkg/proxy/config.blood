@@ -156,10 +156,40 @@ pub fn is_loopback_ip(ip: std.sys.IpAddr) -> bool {
     }
 }
 
+/// Strips a leading `"unix:"` prefix without altering later occurrences inside the path.
+priv fn strip_unix_prefix(spec: str) -> str {
+    let b = std.bytes.of_str(spec)
+    if b.len() < 5u64 {
+        return ""
+    }
+    std.bytes.to_str(b[5..b.len()]) ?? ""
+}
+
+/// True if `name` is a safe pool identifier (`1..=64` ASCII `[A-Za-z0-9._-]`, no `/`, spaces, or CTLs).
+priv fn is_valid_pool_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+            || c == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
 /// Parses a listen endpoint string: `"unix:/path/to.sock"` or `"127.0.0.1:8080"` / `"[::1]:8080"`.
 pub fn parse_listen_addr(spec: str, unix_mode: u32 = 384u32) -> ListenAddr from {} fails { ConfigError } {
     if spec.starts_with("unix:") {
-        let p = spec.replace("unix:", "")
+        let p = strip_unix_prefix(spec)
         if p.is_empty() {
             fail ConfigError.new("unix listen socket path must not be empty")
         }
@@ -176,7 +206,7 @@ pub fn parse_listen_addr(spec: str, unix_mode: u32 = 384u32) -> ListenAddr from 
 /// Parses an upstream backend endpoint string: `"unix:/path/to.sock"` or `"127.0.0.1:3000"`.
 pub fn parse_backend_addr(spec: str) -> BackendAddr from {} fails { ConfigError } {
     if spec.starts_with("unix:") {
-        let p = spec.replace("unix:", "")
+        let p = strip_unix_prefix(spec)
         if p.is_empty() {
             fail ConfigError.new("unix backend socket path must not be empty")
         }
@@ -307,8 +337,8 @@ pub fn Config.validate(config: Config) fails { ConfigError } {
     for i in 0u64..config.pools.len() {
         let p_opt = config.pools.get_view(i)
         let .Some(p) = p_opt else { continue }
-        if p.name.is_empty() {
-            fail ConfigError.new("pool name must not be empty")
+        if !is_valid_pool_name(p.name) {
+            fail ConfigError.new("pool name '${p.name}' must be 1..=64 ASCII [A-Za-z0-9._-] characters")
         }
         if p.backends.is_empty() {
             fail ConfigError.new("pool '${p.name}' must have at least one backend")

@@ -6,6 +6,7 @@
 namespace bloodbal
 
 priv const ADMIN_MAX_RESP_BYTES: u64 = 1_048_576u64
+priv const ADMIN_READ_TIMEOUT_NS: u64 = 1_000_000_000u64
 priv const POLL_INTERVAL_NS: u64 = 500_000_000u64
 priv const KEY_Q: u32 = 'q'
 priv const KEY_UPPER_Q: u32 = 'Q'
@@ -536,33 +537,56 @@ pub fn draw_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
     }
 }
 
-/// Performs a bounded single HTTP/1.1 request against the local admin endpoint and returns its body.
+/// Performs a bounded, timeout-enforced single HTTP/1.1 request against the local admin endpoint.
 priv fn admin_http_call(
     target: proxy.ListenAddr,
     method: str,
     path: str,
-) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
-    let fd = match target {
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let connected = match target {
         .Tcp { addr } => std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 500_000_000i64 }))?
         .Unix { path: sock_path, mode: _ } => std.sys.Unix.connect(sock_path)?
     }
-    defer { std.sys.Net.close_quiet(move fd) }
+    let raw_fd = std.os.into_raw(move connected)
+    let f = std.os.from_raw(raw_fd)
+    defer { std.sys.Net.close_quiet(move f) }
 
     let req = std.bytes.Bytes.with_capacity(160)
     req.push_str(method)
     req.push_byte(' ')
     req.push_str(path)
     req.push_str(" HTTP/1.1\r\nHost: localhost\r\nX-Bloodbal-Admin: 1\r\nConnection: close\r\n\r\n")
-    let _ = std.sys.Net.send(fd, req.view_of())?
+    let _ = std.sys.Net.send(f, req.view_of())?
+
+    // Switch to non-blocking + poll with a strict deadline so a wedged admin socket never freezes the TUI.
+    std.sys.Net.set_nonblocking(f, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let deadline = std.sys.Clock.now() + ADMIN_READ_TIMEOUT_NS
 
     let raw = std.bytes.Bytes.with_capacity(2048)
     loop {
         if raw.len() >= ADMIN_MAX_RESP_BYTES {
             break
         }
-        let n = std.sys.Net.recv_upto(fd, mut raw, 4096u64)?
-        if n == 0u64 {
-            break
+        match try std.sys.Net.recv_upto(f, mut raw, 4096u64) {
+            .Ok(0u64) => break
+            .Ok(_) => continue
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now_ns = std.sys.Clock.now()
+                if now_ns >= deadline {
+                    fail std.sys.io(.TimedOut, "admin response timed out")
+                }
+                let rem = deadline - now_ns
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(rem))?
+                if events.is_empty() && std.sys.Clock.now() >= deadline {
+                    fail std.sys.io(.TimedOut, "admin response timed out")
+                }
+                continue
+            }
+            .Err(e) => fail e
         }
     }
 
@@ -584,7 +608,7 @@ priv fn refresh_dashboard(
     mut st: DashboardState,
     target: proxy.ListenAddr,
     now_ms: u64,
-) needs { std.sys.Net, std.sys.Unix } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
     let status_res = try {
         let s_bytes = admin_http_call(target, "GET", "/status")?
         let p_bytes = admin_http_call(target, "GET", "/pools")?
@@ -617,6 +641,7 @@ pub fn run_dashboard(
     std.sys.Env,
     std.sys.Net,
     std.sys.Unix,
+    std.sys.Poll,
     std.sys.Clock,
     std.sys.Stdio,
     terminal.HostSys,

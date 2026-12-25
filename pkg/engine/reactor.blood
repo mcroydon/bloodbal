@@ -1390,9 +1390,15 @@ priv fn advance_resp_body(
     }
 
     let fl = flush_buf(eng.slots[s].client_fd, mut eng.slots[s].c_tx)
-    if fl == .Failed {
-        close_slot(mut eng, mut poll, s, now)
-        return
+    match fl {
+        .Moved { bytes } if bytes > 0u64 => {
+            eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
+        }
+        .Failed => {
+            close_slot(mut eng, mut poll, s, now)
+            return
+        }
+        _ => ()
     }
 
     if body_done {
@@ -1547,6 +1553,7 @@ priv fn try_parse_response(
                             eng.slots[s].file_stream = stream
                             eng.slots[s].has_file = true
                             eng.slots[s].phase = .SendFile
+                            eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
                             drive_send_file(mut eng, mut poll, s, now)
                         }
                         .ErrorResponse { response } => {
@@ -1676,6 +1683,7 @@ priv fn try_parse_response(
             eng.slots[s].resp_chunk_dec = h1.ChunkDecoder.new(eng.config.limits.h1)
             eng.slots[s].u_rx.consume(head.head_len)
             eng.slots[s].phase = .RelayRespBody
+            eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
             advance_resp_body(mut eng, mut poll, s, false, now)
             return
         }
@@ -1693,7 +1701,11 @@ priv fn drive_send_file(
     if !eng.slots[s].c_tx.is_empty() {
         let fl = flush_buf(eng.slots[s].client_fd, mut eng.slots[s].c_tx)
         match fl {
-            .Moved { bytes: _ } => ()
+            .Moved { bytes } => {
+                if bytes > 0u64 {
+                    eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
+                }
+            }
             .Blocked => return
             .Ended | .Failed => {
                 close_slot(mut eng, mut poll, s, now)
@@ -1711,7 +1723,12 @@ priv fn drive_send_file(
         }
         let st = sendfile_step(eng.slots[s].client_fd, mut eng.slots[s].file_stream)
         match st {
-            .Moved { bytes: _ } => continue
+            .Moved { bytes } => {
+                if bytes > 0u64 {
+                    eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
+                }
+                continue
+            }
             .Blocked => break
             .Ended => {
                 finish_exchange(mut eng, mut poll, s, false, now)
@@ -1852,9 +1869,15 @@ priv fn on_slot_event(
                 return
             }
             if writable && !eng.slots[s].c_tx.is_empty() {
-                if flush_buf(eng.slots[s].client_fd, mut eng.slots[s].c_tx) == .Failed {
-                    close_slot(mut eng, mut poll, s, now)
-                    return
+                match flush_buf(eng.slots[s].client_fd, mut eng.slots[s].c_tx) {
+                    .Moved { bytes } if bytes > 0u64 => {
+                        eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
+                    }
+                    .Failed => {
+                        close_slot(mut eng, mut poll, s, now)
+                        return
+                    }
+                    _ => ()
                 }
                 if eng.slots[s].c_tx.is_empty() && eng.slots[s].upstream_fd < 0i32 {
                     finish_exchange(mut eng, mut poll, s, false, now)
@@ -1870,6 +1893,7 @@ priv fn on_slot_event(
             }
         }
         if readable {
+            let was_empty = eng.slots[s].c_rx.is_empty()
             match recv_some(eng.slots[s].client_fd, mut eng.slots[s].c_rx, IO_CHUNK_BYTES) {
                 .Moved { bytes: _ } => {
                     if phase == .ProxyProto {
@@ -1901,10 +1925,18 @@ priv fn on_slot_event(
                                 }
                                 eng.slots[s].c_rx.consume(header.consumed)
                                 eng.slots[s].phase = .ReadReqHead
+                                eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
                                 try_parse_request(mut eng, mut poll, s, now)
                             }
                         }
                     } else if phase == .ReadReqHead {
+                        // Tighten idle keep-alive deadline to header_timeout_ms once first request byte arrives.
+                        if was_empty {
+                            let hdr_dl = now + eng.config.limits.header_timeout_ms
+                            if eng.slots[s].deadline_ms == 0u64 || hdr_dl < eng.slots[s].deadline_ms {
+                                eng.slots[s].deadline_ms = hdr_dl
+                            }
+                        }
                         try_parse_request(mut eng, mut poll, s, now)
                     } else if phase == .BufferReqBody {
                         advance_req_body(mut eng, mut poll, s, now)
@@ -1982,7 +2014,12 @@ priv fn on_slot_event(
 
     if phase == .RelayRespBody {
         let got_eof = match recv_some(eng.slots[s].upstream_fd, mut eng.slots[s].u_rx, IO_CHUNK_BYTES) {
-            .Moved { bytes: _ } => false
+            .Moved { bytes } => {
+                if bytes > 0u64 {
+                    eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
+                }
+                false
+            }
             .Blocked => dead
             .Ended => true
             .Failed => {

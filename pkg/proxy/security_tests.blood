@@ -284,4 +284,22 @@ test "security: router rejects backslash, encoded slashes, double-encoded dots, 
     assert (try Config.from_toml(
         "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api\"\nbackends = [\"127.0.0.1:3000\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"api\"\n[limits]\nspool_dir = \"/tmp/../etc\"\n"
     )).is_err()
+
+    // Config rejects unsafe pool names containing '/', spaces, or CR/LF
+    assert (try Config.from_toml(
+        "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api/evil\"\nbackends = [\"127.0.0.1:3000\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"api/evil\"\n"
+    )).is_err()
+    assert (try Config.from_toml(
+        "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api bad\"\nbackends = [\"127.0.0.1:3000\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"api bad\"\n"
+    )).is_err()
+
+    // Unix socket prefix stripping preserves inner 'unix:' substrings
+    assert match parse_listen_addr("unix:/tmp/unix:app.sock")? {
+        .Unix { path, mode: _ } => path == "/tmp/unix:app.sock"
+        _ => false
+    }
+    assert match parse_backend_addr("unix:/tmp/unix:up.sock")? {
+        .Unix { path } => path == "/tmp/unix:up.sock"
+        _ => false
+    }
 }
