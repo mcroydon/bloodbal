@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-25
+
+Performance release built and verified on **Blood `0.0.23`** (~60% higher single-worker HTTP/1.1 keep-alive RPS, **3.7× faster** large-body proxy relay at **5.9 GB/s**, **10.5 GB/s** `sendfile` reproxy, and cross-platform multi-worker balancing).
+
+### Performance
+- **Zero-churn `Poll` reactor & `Poll`-monitored `IdlePool` (`pkg/engine`)**: Tracked per-FD poll interest bitmasks (`c_interest`/`u_interest`), kept `client_fd` persistently `.Readable`, and registered upstream FDs once under persistent FD tokens so idle pooled sockets stay monitored in `Poll` with a 2-pass eviction loop — eliminating per-request `kevent`/`epoll_ctl` churn and `recv` probes on steady-state keep-alive hits. Gated `sweep_timeouts` (100 ms) and `drive_health_checks` (25 ms) and reused a single per-tick `Clock.now()`.
+- **Zero-allocation HTTP/1.1 hot path & `O(H)` header hygiene (`pkg/h1`, `pkg/proxy`, `pkg/engine`)**: Added `parse_request_head_into` / `parse_response_head_into` writing into reusable `Engine.scratch_headers`, `Router.resolve_ref` + `write_rewritten_target` (2.9× faster route resolution), direct `c_rx → u_tx` zero-alloc request streaming with replayable `u_tx_sent` offset, cached per-connection `peer_ip_str`, precomputed `Via:` lines (`write_response_head_with_via`), `push_forwarded_header_line`, and single-pass `has_custom_connection` skipping `O(H²)` `is_nominated_by_connection` when no custom tokens exist.
+- **256-byte RFC LUTs & length-dispatched header matching (`pkg/h1`)**: Replaced branch chains with `TCHAR_LUT`, `FVAL_LUT`, and `HOST_REG_LUT` (exhaustively verified over `0..256`), length-dispatched header classification in `parse_headers_into` and `hygiene.blood`, and added single-pass `has_via`, `has_reproxy`, and `range_span` flags.
+- **Zero-copy body relay & larger I/O buffers (`pkg/engine`)**: Added direct `u_rx → client_fd` flush in `advance_resp_body` (guarded against over-reads past `Content-Length`), bounded 8-step `RelayRespBody` drain loops, `64 KiB` socket read chunks, `256 KiB` backpressure watermarks, and `256 KiB` `sendfile_step` chunks (**1.58 → 5.92 GB/s** normal relay, **7.33 → 10.58 GB/s** `X-Reproxy-File` `sendfile`).
+- **Cross-platform multi-worker dispatch (`app`, `pkg/engine`)**: Replaced `SO_REUSEPORT`-only `--workers > 1` (which left secondary workers idle on macOS/Darwin) with a single-listener acceptor dispatching accepted client FDs round-robin over bounded `std.sync.Channel<i32>` + `std.sys.Unix.pair_nonblocking()` wakeups (`1024` listen backlog), working evenly across macOS, Linux, and BSD for both TCP and Unix domain listeners.
+
+### Security
+- Preserved `peer_ip_str` across keep-alive exchanges so `X-Forwarded-For`, `X-Forwarded-Proto`, and `Forwarded` remain accurate on reused connections (with E2E regression test).
+- Bounded multi-worker handoff channels with non-blocking `try_send` and divided `limits.max_connections` across workers so global connection budgets hold under `--workers N`.
+- Tightened `deadline_ms` to `header_timeout_ms` when pipelined partial request bytes are already buffered in `c_rx` on exchange completion, and explicitly deregistered pooled FDs via `IdlePool.evict_all` on config reloads and shutdown.
+
 ## [0.2.1] — 2026-12-25
 
 Security hardening patch release built and verified on **Blood `0.0.23`**.

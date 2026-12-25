@@ -35,7 +35,7 @@ A strict, pure-Blood HTTP/1.1 reverse proxy and internal reproxy in the spirit o
 - [`pkg/h1`](pkg/h1/) (`caps: []`) — Pure sans-I/O RFC 9112 / RFC 9110 HTTP/1.1 parser, chunked codec, hop-by-hop header hygiene, and serializer.
 - [`pkg/proxy`](pkg/proxy/) (`caps: []`) — Routing, CIDR ACLs, upstream pools & load balancing, health checks, Perlbal `X-Reproxy-URL` / `X-Reproxy-File`, HAProxy PROXY protocol v1/v2, and TOML config.
 - [`pkg/engine`](pkg/engine/) (`caps: [.Clock, .Fs, .Net]`) — Non-blocking single-poller (`std.sys.Poll`) dual-socket reactor, keep-alive pooling, active background HTTP/TCP health checks, slow-client upload disk spooling, `sendfile` reproxy, blind `Upgrade` splice, structured access logging, live `SIGHUP` / `POST /reload` hot-reload, and live loopback E2E + RFC 9112 conformance tests.
-- [`app`](app/) (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]`) — `bloodbal` CLI binary (zero-config mode + TOML config, `--workers N` `SO_REUSEPORT` scaling, `--access-log`, `SIGHUP` hot-reload, graceful `SIGINT`/`SIGTERM` drain, and interactive `pkg/tui` `--top` live dashboard).
+- [`app`](app/) (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]`) — `bloodbal` CLI binary (zero-config mode + TOML config, `--workers N` cross-platform round-robin worker scaling, `--access-log`, `SIGHUP` hot-reload, graceful `SIGINT`/`SIGTERM` drain, and interactive `pkg/tui` `--top` live dashboard).
 - [`docs/decisions`](docs/decisions/) — Architecture Decision Records (`ADR-0001` onward).
 - [`docs/rfc-matrix.md`](docs/rfc-matrix.md) — RFC 9110 / RFC 9112 requirement traceability matrix.
 
@@ -88,22 +88,22 @@ kill -HUP <bloodbal_pid>
 
 Invalid TOML or policy errors on `SIGHUP` are rejected while keeping the previous active configuration running; surviving backends preserve EWMA latency, drain state, and counters across reloads.
 
-## Benchmarks (Apple M2, single-threaded `std.sys.Poll`, `--opt 3 --lto thin`)
+## Benchmarks (Apple M2, Blood `0.0.23`, `--opt 3 --lto thin`)
 
 Reproduce with `blood bench` and `python3 bench/bench_proxy.py ./target/bloodbal`:
 
 | Benchmark | Throughput / Median | P99 / Peak RSS |
 |---|---|---|
-| `h1.bench_parse_request_head` (8 headers) | `425.7 ns/iter` (~2.35M req/s) | `435.8 ns` p95 / `1.7 MiB` RSS |
-| `h1.bench_parse_response_head` (7 headers) | `303.3 ns/iter` (~3.30M resp/s) | `309.2 ns` p95 / `1.7 MiB` RSS |
-| `h1.bench_chunk_decode` | `25.74 ns/iter` (~38.8M chunks/s) | `29.10 ns` p95 / `1.7 MiB` RSS |
-| `proxy.bench_router_resolve` | `108.4 ns/iter` (~9.2M routes/s) | `109.1 ns` p95 / `1.9 MiB` RSS |
-| `proxy.bench_pool_pick_rr` (4 backends) | `13.48 ns/iter` (~74.2M ops/s) | `13.73 ns` p95 / `1.9 MiB` RSS |
-| Live keep-alive proxy (1 client) | `23,383 req/s` | `42 µs` P50 / `60 µs` P99 (0 err) |
-| Live keep-alive proxy (8 clients) | `60,410 req/s` | `129 µs` P50 / `190 µs` P99 (0 err) |
-| Live keep-alive proxy (32 clients) | `74,829 req/s` | `417 µs` P50 / `674 µs` P99 (0 err, 99.99% `IdlePool` hit) |
-| Normal proxy body relay (4 MiB × 4 clients) | `1,697.9 MB/s` (`424.5 req/s`) | `9.4 ms` P50 / `10.1 ms` P99 |
-| Perlbal `X-Reproxy-File` `sendfile` (4 MiB × 4 clients) | **`7,747.0 MB/s`** (`1,936.8 req/s`, **4.56× faster**) | `2.0 ms` P50 / `2.9 ms` P99 |
+| `h1.bench_parse_request_head_into` (8 headers, zero-alloc) | `357.5 ns/iter` (~2.80M req/s) | `374.4 ns` p95 / `1.6 MiB` RSS |
+| `h1.bench_parse_response_head` (7 headers) | `262.8 ns/iter` (~3.81M resp/s) | `268.5 ns` p95 / `1.7 MiB` RSS |
+| `h1.bench_chunk_decode` | `18.76 ns/iter` (~53.3M chunks/s) | `21.84 ns` p95 / `1.6 MiB` RSS |
+| `proxy.bench_router_resolve_ref` (zero-alloc) | `42.14 ns/iter` (~23.7M routes/s) | `43.66 ns` p95 / `1.9 MiB` RSS |
+| `proxy.bench_pool_pick_rr` (4 backends) | `13.56 ns/iter` (~73.7M ops/s) | `14.02 ns` p95 / `1.9 MiB` RSS |
+| Live keep-alive proxy (1-worker, 1 client) | `24,916 req/s` | `38 µs` P50 / `61 µs` P99 (0 err) |
+| Live keep-alive proxy (1-worker, 8 clients) | `79,498 req/s` | `96 µs` P50 / `166 µs` P99 (0 err) |
+| Live keep-alive proxy (1-worker, 32 clients) | `117,802–119,728 req/s` (~96% of 2-hop `lo0` ceiling) | `256–260 µs` P50 / `428–450 µs` P99 (0 err, 99.99% `IdlePool` hit) |
+| Normal proxy body relay (4 MiB × 4 clients) | **`5,916.7 MB/s`** (`1,479.2 req/s`) | `2.6 ms` P50 / `3.9 ms` P99 |
+| Perlbal `X-Reproxy-File` `sendfile` (4 MiB × 4 clients) | **`10,577.6 MB/s`** (`2,644.4 req/s`, **~10.6 GB/s**) | `1.45 ms` P50 / `2.4 ms` P99 |
 
 ## Testing, Conformance & Coverage
 
@@ -116,9 +116,9 @@ Because Blood is pre-alpha and any runtime trap (`bounds_check`, integer overflo
 3. **Seeded fuzz & property tests (`blood test --seeds 512`)**
    - `std.Tape` fuzzers feed arbitrary raw bytes into request, response, chunked, PROXY protocol, Range, and host/path parsers asserting **zero runtime traps**, alongside chunked encode→decode round-trip properties at arbitrary split boundaries.
 4. **Live loopback E2E & headless TUI suites (`pkg/engine`, `app`)**
-   - 54 total Blood tests including live loopback integration tests for keep-alive `IdlePool` reuse, `100-continue` + chunked framing, `103 Early Hints` + `Max-Forwards`, `X-Reproxy-File` (`sendfile`, `206`/`416`, escape denial), `X-Reproxy-URL` (+ metadata SSRF block), blind `101 Upgrade` tunneling, active HTTP health checks, slow-client upload disk spooling, live config hot-reload, `SO_REUSEPORT` multi-worker scaling, and headless `pkg/tui` (`tui.TestApp` + `tui.lint_layout`) rendering.
+   - 62 total Blood tests including live loopback integration tests for keep-alive `IdlePool` reuse, `100-continue` + chunked framing, `103 Early Hints` + `Max-Forwards`, `X-Reproxy-File` (`sendfile`, `206`/`416`, escape denial), `X-Reproxy-URL` (+ metadata SSRF block), blind `101 Upgrade` tunneling, active HTTP health checks, slow-client upload disk spooling, live config hot-reload, round-robin multi-worker balancing, security regression suites, and headless `pkg/tui` (`tui.TestApp` + `tui.lint_layout`) rendering.
 5. **Black-box RFC 9112 / RFC 9110 wire probes ([conformance/runners/rfc9112_probe.py](conformance/runners/rfc9112_probe.py))**
-   - 38 raw-socket probes run directly against the compiled `--opt 3 --lto thin` binary on every CI run and release build, verifying exact HTTP status codes, header scrubbing, admin endpoints, and zero process traps.
+   - 44 raw-socket probes run directly against the compiled `--opt 3 --lto thin` binary on every CI run and release build, verifying exact HTTP status codes, header scrubbing, admin endpoints, CSRF/DNS-rebinding defenses, and zero process traps.
 6. **Third-party MIT conformance verification**
    - Validated against MIT-licensed external HTTP/1.1 test suites — including `http-arena/Http11Probe` (155 live smuggling, malformed-input, normalization, and compliance cases) and `nodejs/llhttp` strict request fixtures — with regressions folded permanently into `rfc9112_probe.py`.
 

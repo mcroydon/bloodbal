@@ -6,7 +6,7 @@
 namespace engine
 
 /// Engine package version.
-pub const VERSION: str = "0.2.1"
+pub const VERSION: str = "0.2.2"
 
 /// Runtime counters returned when an `Engine` finishes serving.
 @derive(Eq, Show)
