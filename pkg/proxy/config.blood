@@ -46,6 +46,11 @@ pub struct PoolConfig {
     pub idle_timeout_ms: u64 = 60_000u64
     pub allow_reproxy: bool = false
     pub retry_idempotent: bool = true
+    pub health_check_path: str = ""
+    pub health_check_interval_ms: u64 = 5_000u64
+    pub health_check_timeout_ms: u64 = 2_000u64
+    pub health_check_unhealthy_threshold: u32 = 2u32
+    pub health_check_healthy_threshold: u32 = 2u32
 }
 
 /// Route rule matching optional Host (exact or `*.suffix`) + path prefix -> upstream pool.
@@ -298,6 +303,23 @@ pub fn Config.validate(config: Config) fails { ConfigError } {
                 }
             }
         }
+        if !p.health_check_path.is_empty() {
+            let hc = p.health_check_path
+            if hc != "tcp" {
+                if hc.byte(0) != '/' || !h1.is_valid_header_value_str(hc) || hc.contains(" ") || hc.contains("\t") {
+                    fail ConfigError.new("pool '${p.name}' health_check_path must be \"tcp\" or a valid path starting with '/'")
+                }
+            }
+            if p.health_check_interval_ms < 50u64 {
+                fail ConfigError.new("pool '${p.name}' health_check_interval_ms must be >= 50")
+            }
+            if p.health_check_timeout_ms < 50u64 {
+                fail ConfigError.new("pool '${p.name}' health_check_timeout_ms must be >= 50")
+            }
+            if p.health_check_unhealthy_threshold == 0u32 || p.health_check_healthy_threshold == 0u32 {
+                fail ConfigError.new("pool '${p.name}' health_check thresholds must be >= 1")
+            }
+        }
     }
 
     if config.routes.is_empty() {
@@ -413,6 +435,11 @@ pub fn Config.from_toml(text: str) -> Config fails { ConfigError } {
             let idle_ms = toml_u64_or(pv, "idle_timeout_ms", 60_000u64)?
             let allow_reproxy = pv.get_bool("allow_reproxy") ?? false
             let retry_idempotent = pv.get_bool("retry_idempotent") ?? true
+            let health_check_path = pv.get_str("health_check_path") ?? ""
+            let health_check_interval_ms = toml_u64_or(pv, "health_check_interval_ms", 5_000u64)?
+            let health_check_timeout_ms = toml_u64_or(pv, "health_check_timeout_ms", 2_000u64)?
+            let health_check_unhealthy_threshold = toml_u32_or(pv, "health_check_unhealthy_threshold", 2u32)?
+            let health_check_healthy_threshold = toml_u32_or(pv, "health_check_healthy_threshold", 2u32)?
 
             let backends: Vec<BackendConfig> = []
             if pv.get_array("backends") is .Some(b_vals) {
@@ -443,6 +470,11 @@ pub fn Config.from_toml(text: str) -> Config fails { ConfigError } {
                 idle_timeout_ms: idle_ms,
                 allow_reproxy,
                 retry_idempotent,
+                health_check_path: move health_check_path,
+                health_check_interval_ms,
+                health_check_timeout_ms,
+                health_check_unhealthy_threshold,
+                health_check_healthy_threshold,
             })
         }
     }

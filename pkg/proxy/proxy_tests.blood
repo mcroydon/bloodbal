@@ -312,3 +312,30 @@ test "UpstreamPool EWMA prefers consistently faster backend" {
 
     assert pool.pick(10u64, .None) == .Some(1u32)
 }
+
+test "UpstreamPool active health check thresholds and TOML validation" {
+    let valid_toml = "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api\"\nhealth_check_path = \"/healthz\"\nhealth_check_interval_ms = 500\nhealth_check_timeout_ms = 200\nhealth_check_unhealthy_threshold = 2\nhealth_check_healthy_threshold = 2\nbackends = [\"127.0.0.1:3001\", \"127.0.0.1:3002\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"api\"\n"
+    let cfg = Config.from_toml(valid_toml)?
+    let pool = UpstreamPool.from_config(cfg.pools[0])
+    assert pool.healthy_count(0u64) == 2u64
+
+    // 1 failure is below threshold (2) -> still healthy
+    pool.record_health_err(0u32)
+    assert pool.healthy_count(0u64) == 2u64
+    // 2nd consecutive failure -> marked unhealthy and skipped by pick()
+    pool.record_health_err(0u32)
+    assert pool.healthy_count(0u64) == 1u64
+    assert pool.pick(0u64, .None) == .Some(1u32)
+    pool.release_ok(1u32, 100u64)
+
+    // 1 success is below recovery threshold (2) -> still unhealthy
+    pool.record_health_ok(0u32)
+    assert pool.healthy_count(0u64) == 1u64
+    // 2nd consecutive success -> recovered!
+    pool.record_health_ok(0u32)
+    assert pool.healthy_count(0u64) == 2u64
+
+    // Reject invalid health_check_path (missing leading '/')
+    let bad_toml = "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api\"\nhealth_check_path = \"healthz\"\nbackends = [\"127.0.0.1:3001\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"api\"\n"
+    assert (try Config.from_toml(bad_toml)).is_err()
+}

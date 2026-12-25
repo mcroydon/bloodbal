@@ -21,6 +21,9 @@ pub struct BackendState {
     pub total_requests: u64
     pub total_errors: u64
     pub draining: bool
+    pub active_healthy: bool = true
+    pub hc_consecutive_ok: u32 = 0u32
+    pub hc_consecutive_fail: u32 = 0u32
 }
 
 /// Snapshot of a backend's health and load for admin/metrics reporting.
@@ -31,6 +34,7 @@ pub struct BackendStats {
     pub consecutive_failures: u32
     pub ejected: bool
     pub draining: bool
+    pub active_healthy: bool
     pub ewma_us: u64
     pub total_requests: u64
     pub total_errors: u64
@@ -46,6 +50,11 @@ pub struct UpstreamPool {
     pub idle_timeout_ms: u64
     pub allow_reproxy: bool
     pub retry_idempotent: bool
+    pub health_check_path: str
+    pub health_check_interval_ms: u64
+    pub health_check_timeout_ms: u64
+    pub health_check_unhealthy_threshold: u32
+    pub health_check_healthy_threshold: u32
     pub backends: Vec<BackendState>
 }
 
@@ -84,6 +93,11 @@ pub fn UpstreamPool.from_config(config: PoolConfig) -> UpstreamPool {
         idle_timeout_ms: config.idle_timeout_ms,
         allow_reproxy: config.allow_reproxy,
         retry_idempotent: config.retry_idempotent,
+        health_check_path: config.health_check_path.clone(),
+        health_check_interval_ms: config.health_check_interval_ms,
+        health_check_timeout_ms: config.health_check_timeout_ms,
+        health_check_unhealthy_threshold: config.health_check_unhealthy_threshold,
+        health_check_healthy_threshold: config.health_check_healthy_threshold,
         backends: move backends,
     }
 }
@@ -95,7 +109,7 @@ priv fn is_eligible(b: BackendState, idx: u32, now_ms: u64, exclude: Option<u32>
             return false
         }
     }
-    if b.draining {
+    if b.draining || !b.active_healthy {
         return false
     }
     if b.max_conns > 0u32 && b.active_conns >= b.max_conns {
@@ -113,7 +127,7 @@ pub fn UpstreamPool.healthy_count(p: UpstreamPool, now_ms: u64) -> u64 {
     for i in 0u64..p.backends.len() {
         let bo = p.backends.get_view(i)
         if bo is .Some(b) {
-            if !b.draining && (b.ejected_until_ms == 0u64 || now_ms >= b.ejected_until_ms) {
+            if !b.draining && b.active_healthy && (b.ejected_until_ms == 0u64 || now_ms >= b.ejected_until_ms) {
                 count += 1
             }
         }
@@ -268,6 +282,38 @@ pub fn UpstreamPool.set_weight(mut p: UpstreamPool, idx: u32, weight: u32) -> bo
     true
 }
 
+/// Records one successful active background health check for backend `idx`.
+pub fn UpstreamPool.record_health_ok(mut p: UpstreamPool, idx: u32) {
+    let i = idx.to_u64()
+    if i >= p.backends.len() {
+        return
+    }
+    p.backends[i].hc_consecutive_fail = 0u32
+    if p.backends[i].hc_consecutive_ok < std.u32.MAX {
+        p.backends[i].hc_consecutive_ok = p.backends[i].hc_consecutive_ok + 1u32
+    }
+    if !p.backends[i].active_healthy && p.backends[i].hc_consecutive_ok >= p.health_check_healthy_threshold {
+        p.backends[i].active_healthy = true
+        p.backends[i].consecutive_failures = 0u32
+        p.backends[i].ejected_until_ms = 0u64
+    }
+}
+
+/// Records one failed active background health check for backend `idx`.
+pub fn UpstreamPool.record_health_err(mut p: UpstreamPool, idx: u32) {
+    let i = idx.to_u64()
+    if i >= p.backends.len() {
+        return
+    }
+    p.backends[i].hc_consecutive_ok = 0u32
+    if p.backends[i].hc_consecutive_fail < std.u32.MAX {
+        p.backends[i].hc_consecutive_fail = p.backends[i].hc_consecutive_fail + 1u32
+    }
+    if p.backends[i].active_healthy && p.backends[i].hc_consecutive_fail >= p.health_check_unhealthy_threshold {
+        p.backends[i].active_healthy = false
+    }
+}
+
 /// Returns a point-in-time stats snapshot for backend `idx`.
 pub fn UpstreamPool.stats(p: UpstreamPool, idx: u32, now_ms: u64) -> Option<BackendStats> {
     let i = idx.to_u64()
@@ -282,6 +328,7 @@ pub fn UpstreamPool.stats(p: UpstreamPool, idx: u32, now_ms: u64) -> Option<Back
             consecutive_failures: b.consecutive_failures,
             ejected: b.ejected_until_ms > 0u64 && now_ms < b.ejected_until_ms,
             draining: b.draining,
+            active_healthy: b.active_healthy,
             ewma_us: b.ewma_us,
             total_requests: b.total_requests,
             total_errors: b.total_errors,

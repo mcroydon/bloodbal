@@ -732,3 +732,97 @@ test "end-to-end RFC 9110 interim 103 Early Hints and Max-Forwards decrement" {
         assert st.pool_hits >= 2u64
     }
 }
+
+priv fn run_hc_backend(raw_listener: i32, healthy: std.sync.Atomic<bool>, tag: str, stop: std.sync.Atomic<bool>) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    while !stop.load(.Acquire) {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(conn) = move accepted else {
+            continue
+        }
+        let _ = try std.sys.Net.set_nonblocking(conn, false)
+        let buf = std.bytes.Bytes.new()
+        let got = read_mock_req(conn, mut buf)
+        if got is .Some((head, raw_vec, _body)) {
+            let target = std.bytes.to_str(head.target.slice(raw_vec.view_of())) ?? "/"
+            if target == "/healthz" {
+                let status_line = if healthy.load(.Acquire) { "HTTP/1.1 200 OK\r\n" } else { "HTTP/1.1 503 Service Unavailable\r\n" }
+                let resp = "${status_line}Content-Length: 2\r\nConnection: close\r\n\r\nok"
+                std.sys.Net.send(conn, std.bytes.of_str(resp)) ?? ()
+            } else {
+                let resp = std.bytes.Bytes.new()
+                resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
+                resp.push_u64(tag.len())
+                resp.push_str("\r\nConnection: close\r\n\r\n")
+                resp.push_str(tag)
+                std.sys.Net.send(conn, resp.view_of()) ?? ()
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "end-to-end active background HTTP health checks mark failing backend unhealthy and recover it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (b0_port, b0_raw) = bind_ephemeral()?
+        let (b1_port, b1_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+        let (admin_port, admin_raw) = bind_ephemeral()?
+
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\nadmin = \"127.0.0.1:$admin_port\"\n[[pools]]\nname = \"api\"\nbalance = \"round_robin\"\nhealth_check_path = \"/healthz\"\nhealth_check_interval_ms = 50\nhealth_check_timeout_ms = 500\nhealth_check_unhealthy_threshold = 2\nhealth_check_healthy_threshold = 2\nbackends = [\"127.0.0.1:$b0_port\", \"127.0.0.1:$b1_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"api\"\n"
+        let b0_healthy = std.sync.Atomic.new(false)
+        let b1_healthy = std.sync.Atomic.new(true)
+        let stop = std.sync.Atomic.new(false)
+
+        let (seen_unhealthy, r1, r2, seen_recovered, metrics_txt, stats) = scope {
+            let t_b0 = fork { run_hc_backend(b0_raw, b0_healthy, "hc-b0", stop) }
+            let t_b1 = fork { run_hc_backend(b1_raw, b1_healthy, "hc-b1", stop) }
+            let t_proxy = fork { run_proxy_with_admin_raw(toml_cfg, proxy_raw, admin_raw, stop)? }
+
+            // 1. Wait until active health checks mark b0 unhealthy (503 x 2, 50ms interval).
+            let went_unhealthy = false
+            let d1 = std.sys.Clock.now() + 2_000_000_000u64
+            while std.sys.Clock.now() < d1 {
+                let pj = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+                if pj.contains("\"active_healthy\":false") && pj.contains("\"healthy\":1") {
+                    went_unhealthy = true
+                    break
+                }
+            }
+
+            // 2. Traffic must route exclusively to healthy b1!
+            let h1 = roundtrip_close(proxy_port, "GET /a HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            let h2 = roundtrip_close(proxy_port, "GET /b HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+
+            // 3. Flip b0 back to 200 OK and wait until active health checks recover it!
+            b0_healthy.store(true, .Release)
+            let recovered = false
+            let d2 = std.sys.Clock.now() + 2_000_000_000u64
+            while std.sys.Clock.now() < d2 {
+                let pj = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+                if !pj.contains("\"active_healthy\":false") && pj.contains("\"healthy\":2") {
+                    recovered = true
+                    break
+                }
+            }
+            let mt = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_b0)
+            let _ = std.tasks.Task.join_ok(move t_b1)
+            let st = std.tasks.Task.join(move t_proxy)
+            (went_unhealthy, move h1, move h2, recovered, move mt, move st)
+        }
+
+        assert seen_unhealthy
+        assert r1.ends_with("\r\n\r\nhc-b1")
+        assert r2.ends_with("\r\n\r\nhc-b1")
+        assert seen_recovered
+        assert metrics_txt.contains("bloodbal_backend_healthy{pool=\"api\",backend=\"127.0.0.1:$b0_port\"} 1")
+
+        let st = stats?
+        assert st.requests_completed == 2u64
+    }
+}

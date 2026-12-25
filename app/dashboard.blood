@@ -49,6 +49,7 @@ pub struct BackendPayload {
     pub consecutive_failures: u64 = 0u64
     pub ejected: bool = false
     pub draining: bool = false
+    pub active_healthy: bool = true
     pub ewma_us: u64 = 0u64
     pub total_requests: u64 = 0u64
     pub total_errors: u64 = 0u64
@@ -79,6 +80,7 @@ pub struct BackendRow {
     pub consecutive_failures: u64
     pub ejected: bool
     pub draining: bool
+    pub active_healthy: bool
     pub ewma_us: u64
     pub total_requests: u64
     pub total_errors: u64
@@ -158,6 +160,7 @@ pub fn DashboardState.apply_snapshot(
                 consecutive_failures: be.consecutive_failures,
                 ejected: be.ejected,
                 draining: be.draining,
+                active_healthy: be.active_healthy,
                 ewma_us: be.ewma_us,
                 total_requests: be.total_requests,
                 total_errors: be.total_errors,
@@ -342,6 +345,8 @@ pub fn draw_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
                     let row_bg = if is_sel { th.selected } else { tui.COLOR_DEFAULT }
                     let (badge, badge_fg) = if row.draining {
                         ("DRAINING", th.warn.foreground)
+                    } else if !row.active_healthy {
+                        ("UNHEALTHY", th.danger.foreground)
                     } else if row.ejected {
                         ("EJECTED", th.danger.foreground)
                     } else {

@@ -1,0 +1,323 @@
+/// Non-blocking active background health checks running inside `Engine`'s `std.sys.Poll` loop.
+///
+/// Supports both raw TCP/Unix connect probes (`health_check_path = "tcp"`) and HTTP/1.1
+/// `GET <path>` probes (expecting `200..=399`) with zero extra threads and zero blocking I/O.
+namespace engine
+
+priv const TOKEN_HC_BASE: u64 = 1_000_000u64
+priv const HC_MAX_RESP_BYTES: u64 = 4_096u64
+
+@derive(Eq, Show, Copy)
+priv enum ProbePhase {
+    Idle
+    Connecting
+    Sending
+    Reading
+}
+
+priv struct HealthProbe {
+    pool_idx: u32
+    backend_idx: u32
+    is_tcp_only: bool
+    phase: ProbePhase
+    fd: i32
+    next_run_ms: u64
+    deadline_ms: u64
+    tx: std.bytes.Bytes
+    rx: std.bytes.Bytes
+}
+
+priv fn health_token(idx: u64) -> std.sys.Token {
+    std.sys.Token { raw: TOKEN_HC_BASE + idx }
+}
+
+/// Closes all active health probe sockets (called on shutdown or config reload).
+priv fn close_all_health_probes(mut eng: Engine, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0u64..eng.health_probes.len() {
+        let fd = eng.health_probes[i].fd
+        if fd >= 0i32 {
+            poll_drop(mut poll, fd)
+            close_raw_net(fd)
+            eng.health_probes[i].fd = -1i32
+            eng.health_probes[i].phase = .Idle
+        }
+    }
+    eng.health_probes.clear()
+}
+
+/// Rebuilds the active health probe table whenever `eng.config_gen` changes.
+priv fn sync_health_probes(mut eng: Engine, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if eng.health_gen == eng.config_gen {
+        return
+    }
+    close_all_health_probes(mut eng, mut poll)
+    for pi in 0u64..eng.pools.len() {
+        let po = eng.pools.get_view(pi)
+        let .Some(pool) = po else { continue }
+        if pool.health_check_path.is_empty() {
+            continue
+        }
+        let is_tcp_only = pool.health_check_path == "tcp"
+        for bi in 0u64..pool.backends.len() {
+            eng.health_probes.push(HealthProbe {
+                pool_idx: pi.to_u32(),
+                backend_idx: bi.to_u32(),
+                is_tcp_only,
+                phase: .Idle,
+                fd: -1i32,
+                next_run_ms: now,
+                deadline_ms: 0u64,
+                tx: std.bytes.Bytes.new(),
+                rx: std.bytes.Bytes.new(),
+            })
+        }
+    }
+    eng.health_gen = eng.config_gen
+}
+
+/// Completes a health probe attempt, records health outcome, and schedules the next interval.
+priv fn finish_health_probe(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    idx: u64,
+    ok: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let fd = eng.health_probes[idx].fd
+    if fd >= 0i32 {
+        poll_drop(mut poll, fd)
+        close_raw_net(fd)
+        eng.health_probes[idx].fd = -1i32
+    }
+    eng.health_probes[idx].tx.clear()
+    eng.health_probes[idx].rx.clear()
+    eng.health_probes[idx].phase = .Idle
+    eng.health_probes[idx].deadline_ms = 0u64
+
+    let pidx = eng.health_probes[idx].pool_idx.to_u64()
+    let bidx = eng.health_probes[idx].backend_idx
+    if pidx < eng.pools.len() {
+        if ok {
+            eng.pools[pidx].record_health_ok(bidx)
+        } else {
+            eng.pools[pidx].record_health_err(bidx)
+        }
+        eng.health_probes[idx].next_run_ms = now + eng.pools[pidx].health_check_interval_ms
+    } else {
+        eng.health_probes[idx].next_run_ms = now + 5_000u64
+    }
+}
+
+/// Builds the HTTP/1.1 active health check request into `eng.health_probes[idx].tx`.
+priv fn prepare_health_request(mut eng: Engine, idx: u64) {
+    eng.health_probes[idx].tx.clear()
+    let pidx = eng.health_probes[idx].pool_idx.to_u64()
+    let bidx = eng.health_probes[idx].backend_idx.to_u64()
+    if pidx >= eng.pools.len() || bidx >= eng.pools[pidx].backends.len() {
+        return
+    }
+    let host_hdr = match eng.pools[pidx].backends[bidx].addr {
+        .Tcp { addr } => addr.text()
+        .Unix { path: _ } => "localhost"
+    }
+    eng.health_probes[idx].tx.push_str("GET ")
+    eng.health_probes[idx].tx.push_str(eng.pools[pidx].health_check_path)
+    eng.health_probes[idx].tx.push_str(" HTTP/1.1\r\nHost: ")
+    eng.health_probes[idx].tx.push_str(host_hdr)
+    eng.health_probes[idx].tx.push_str("\r\nUser-Agent: bloodbal-hc\r\nConnection: close\r\n\r\n")
+}
+
+/// Advances sending an HTTP health probe request.
+priv fn drive_health_send(mut eng: Engine, mut poll: std.sys.Poller, idx: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = eng.health_probes[idx].fd
+    match flush_buf(fd, mut eng.health_probes[idx].tx) {
+        .Moved { bytes: _ } => {
+            if eng.health_probes[idx].tx.is_empty() {
+                eng.health_probes[idx].phase = .Reading
+                if !poll_watch(mut poll, fd, health_token(idx), std.sys.Interest.of(.Readable)) {
+                    finish_health_probe(mut eng, mut poll, idx, false, now)
+                }
+            } else {
+                if !poll_watch(mut poll, fd, health_token(idx), std.sys.Interest.of(.Writable)) {
+                    finish_health_probe(mut eng, mut poll, idx, false, now)
+                }
+            }
+        }
+        .Blocked => {
+            if !poll_watch(mut poll, fd, health_token(idx), std.sys.Interest.of(.Writable)) {
+                finish_health_probe(mut eng, mut poll, idx, false, now)
+            }
+        }
+        .Ended | .Failed => finish_health_probe(mut eng, mut poll, idx, false, now)
+    }
+}
+
+/// Starts one due active health probe for `eng.health_probes[idx]`.
+priv fn start_health_probe(mut eng: Engine, mut poll: std.sys.Poller, idx: u64, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let pidx = eng.health_probes[idx].pool_idx.to_u64()
+    let bidx = eng.health_probes[idx].backend_idx.to_u64()
+    if pidx >= eng.pools.len() || bidx >= eng.pools[pidx].backends.len() {
+        return
+    }
+    let timeout_ms = eng.pools[pidx].health_check_timeout_ms
+    let is_tcp_only = eng.health_probes[idx].is_tcp_only
+    let addr = match eng.pools[pidx].backends[bidx].addr {
+        .Tcp { addr } => proxy.BackendAddr.Tcp { addr }
+        .Unix { path } => proxy.BackendAddr.Unix { path: path.clone() }
+    }
+
+    eng.health_probes[idx].rx.clear()
+    eng.health_probes[idx].deadline_ms = now + timeout_ms
+
+    match move addr {
+        .Tcp { addr: sa } => {
+            match try std.sys.Net.connect_start(sa) {
+                .Ok(.Connected { fd }) => {
+                    eng.health_probes[idx].fd = std.os.into_raw(move fd)
+                    if is_tcp_only {
+                        finish_health_probe(mut eng, mut poll, idx, true, now)
+                    } else {
+                        prepare_health_request(mut eng, idx)
+                        eng.health_probes[idx].phase = .Sending
+                        drive_health_send(mut eng, mut poll, idx, now)
+                    }
+                }
+                .Ok(.InProgress { fd }) => {
+                    let raw = std.os.into_raw(move fd)
+                    eng.health_probes[idx].fd = raw
+                    eng.health_probes[idx].phase = .Connecting
+                    if !poll_watch(mut poll, raw, health_token(idx), std.sys.Interest.of(.Writable)) {
+                        finish_health_probe(mut eng, mut poll, idx, false, now)
+                    }
+                }
+                .Err(_) => finish_health_probe(mut eng, mut poll, idx, false, now)
+            }
+        }
+        .Unix { path } => {
+            match try std.sys.Unix.connect(path) {
+                .Ok(fd) => {
+                    let nb = try std.sys.Net.set_nonblocking(fd, true)
+                    let raw = std.os.into_raw(move fd)
+                    if nb.is_err() {
+                        close_raw_net(raw)
+                        finish_health_probe(mut eng, mut poll, idx, false, now)
+                        return
+                    }
+                    eng.health_probes[idx].fd = raw
+                    if is_tcp_only {
+                        finish_health_probe(mut eng, mut poll, idx, true, now)
+                    } else {
+                        prepare_health_request(mut eng, idx)
+                        eng.health_probes[idx].phase = .Sending
+                        drive_health_send(mut eng, mut poll, idx, now)
+                    }
+                }
+                .Err(_) => finish_health_probe(mut eng, mut poll, idx, false, now)
+            }
+        }
+    }
+}
+
+/// Handles a poll readiness event for health probe `idx`.
+priv fn on_health_event(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    idx: u64,
+    readable: bool,
+    writable: bool,
+    dead: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= eng.health_probes.len() {
+        return
+    }
+    let phase = eng.health_probes[idx].phase
+    if phase == .Idle {
+        return
+    }
+    let fd = eng.health_probes[idx].fd
+    if fd < 0i32 {
+        finish_health_probe(mut eng, mut poll, idx, false, now)
+        return
+    }
+
+    if phase == .Connecting {
+        let uf = std.os.from_raw(fd)
+        let fin = try std.sys.Net.connect_finish(uf)
+        let _ = std.os.into_raw(move uf)
+        if fin.is_err() || dead {
+            finish_health_probe(mut eng, mut poll, idx, false, now)
+            return
+        }
+        if eng.health_probes[idx].is_tcp_only {
+            finish_health_probe(mut eng, mut poll, idx, true, now)
+        } else {
+            prepare_health_request(mut eng, idx)
+            eng.health_probes[idx].phase = .Sending
+            drive_health_send(mut eng, mut poll, idx, now)
+        }
+        return
+    }
+
+    if phase == .Sending {
+        if dead {
+            finish_health_probe(mut eng, mut poll, idx, false, now)
+        } else if writable {
+            drive_health_send(mut eng, mut poll, idx, now)
+        }
+        return
+    }
+
+    if phase == .Reading {
+        if readable {
+            let cap = if eng.health_probes[idx].rx.len() < HC_MAX_RESP_BYTES {
+                HC_MAX_RESP_BYTES - eng.health_probes[idx].rx.len()
+            } else {
+                0u64
+            }
+            if cap == 0u64 {
+                finish_health_probe(mut eng, mut poll, idx, false, now)
+                return
+            }
+            match recv_some(fd, mut eng.health_probes[idx].rx, cap) {
+                .Moved { bytes: _ } => {
+                    match h1.parse_response_head(eng.health_probes[idx].rx.view_of(), .Get, h1.Limits.default()) {
+                        .Complete { head } => {
+                            let ok = head.status >= 200u16 && head.status <= 399u16
+                            finish_health_probe(mut eng, mut poll, idx, ok, now)
+                        }
+                        .Incomplete => {
+                            if dead {
+                                finish_health_probe(mut eng, mut poll, idx, false, now)
+                            }
+                        }
+                        .Error { err: _ } => finish_health_probe(mut eng, mut poll, idx, false, now)
+                    }
+                }
+                .Blocked => {
+                    if dead {
+                        finish_health_probe(mut eng, mut poll, idx, false, now)
+                    }
+                }
+                .Ended | .Failed => finish_health_probe(mut eng, mut poll, idx, false, now)
+            }
+        } else if dead {
+            finish_health_probe(mut eng, mut poll, idx, false, now)
+        }
+    }
+}
+
+/// Runs periodic scheduling and timeout enforcement for all active health probes.
+priv fn drive_health_checks(mut eng: Engine, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    sync_health_probes(mut eng, mut poll, now)
+    for i in 0u64..eng.health_probes.len() {
+        let phase = eng.health_probes[i].phase
+        if phase == .Idle {
+            if now >= eng.health_probes[i].next_run_ms {
+                start_health_probe(mut eng, mut poll, i, now)
+            }
+        } else if eng.health_probes[i].deadline_ms > 0u64 && now >= eng.health_probes[i].deadline_ms {
+            finish_health_probe(mut eng, mut poll, i, false, now)
+        }
+    }
+}

@@ -114,6 +114,8 @@ priv fn render_pools_json(eng: Engine, now: u64) -> std.bytes.Bytes {
             b.push_str(if ejected { "true" } else { "false" })
             b.push_str(",\"draining\":")
             b.push_str(if be.draining { "true" } else { "false" })
+            b.push_str(",\"active_healthy\":")
+            b.push_str(if be.active_healthy { "true" } else { "false" })
             b.push_str(",\"ewma_us\":")
             b.push_u64(be.ewma_us)
             b.push_str(",\"total_requests\":")
@@ -225,6 +227,24 @@ pub fn render_prometheus_metrics(eng: Engine, now: u64) -> std.bytes.Bytes {
             push_json_escaped(mut out, addr_txt)
             out.push_str("} ")
             out.push_u64(if ejected { 1u64 } else { 0u64 })
+            out.push_byte('\n')
+        }
+    }
+
+    out.push_str("# HELP bloodbal_backend_healthy Whether backend passes active health checks (1=healthy, 0=unhealthy)\n# TYPE bloodbal_backend_healthy gauge\n")
+    for pi in 0u64..eng.pools.len() {
+        let po = eng.pools.get_view(pi)
+        let .Some(pool) = po else { continue }
+        for bi in 0u64..pool.backends.len() {
+            let bo = pool.backends.get_view(bi)
+            let .Some(be) = bo else { continue }
+            let addr_txt = backend_addr_text(be.addr)
+            out.push_str("bloodbal_backend_healthy{pool=")
+            push_json_escaped(mut out, pool.name)
+            out.push_str(",backend=")
+            push_json_escaped(mut out, addr_txt)
+            out.push_str("} ")
+            out.push_u64(if be.active_healthy { 1u64 } else { 0u64 })
             out.push_byte('\n')
         }
     }

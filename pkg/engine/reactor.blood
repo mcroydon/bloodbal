@@ -174,6 +174,8 @@ pub struct Engine {
     pub idle_pool: IdlePool
     pub stats: Stats
     priv config_gen: u64
+    priv health_gen: u64
+    priv health_probes: Vec<HealthProbe>
     priv slots: Vec<ConnSlot>
     priv active_conns: u32
 }
@@ -200,6 +202,8 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
         idle_pool: IdlePool.new(),
         stats: Stats {},
         config_gen: 1u64,
+        health_gen: 0u64,
+        health_probes: [],
         slots: [],
         active_conns: 0u32,
     }
@@ -264,6 +268,9 @@ pub fn Engine.reload_config(mut eng: Engine, move config: proxy.Config) needs { 
                         np.backends[bi].ewma_us = old_b.ewma_us
                         np.backends[bi].has_latency_sample = old_b.has_latency_sample
                         np.backends[bi].draining = old_b.draining
+                        np.backends[bi].active_healthy = old_b.active_healthy
+                        np.backends[bi].hc_consecutive_ok = old_b.hc_consecutive_ok
+                        np.backends[bi].hc_consecutive_fail = old_b.hc_consecutive_fail
                         np.backends[bi].consecutive_failures = old_b.consecutive_failures
                         np.backends[bi].ejected_until_ms = old_b.ejected_until_ms
                         np.backends[bi].total_requests = old_b.total_requests
@@ -1964,6 +1971,10 @@ pub fn Engine.serve_with_control(
             break
         }
 
+        if !draining {
+            drive_health_checks(mut eng, mut poll, now)
+        }
+
         let wait_res = try std.sys.Poll.wait(mut poll, mut ready, .Some(POLL_SLICE_NS))
         if wait_res.is_ok() {
             let tick_now = now_ms()
@@ -1977,6 +1988,17 @@ pub fn Engine.serve_with_control(
                     if !draining && raw_admin >= 0i32 {
                         accept_admin(mut eng, mut poll, raw_admin, tick_now)
                     }
+                } else if ev.token.raw >= TOKEN_HC_BASE {
+                    let hc_idx = ev.token.raw - TOKEN_HC_BASE
+                    on_health_event(
+                        mut eng,
+                        mut poll,
+                        hc_idx,
+                        ev.readable,
+                        ev.writable,
+                        ev.hangup || ev.error,
+                        tick_now,
+                    )
                 } else if ev.token.raw >= 4u64 {
                     let s = (ev.token.raw / 2u64) - 2u64
                     let is_up = (ev.token.raw & 1u64) == 1u64
@@ -1996,8 +2018,9 @@ pub fn Engine.serve_with_control(
         sweep_timeouts(mut eng, mut poll, now_ms())
     }
 
-    // Clean shutdown of all remaining slots, idle upstream pool, poller, and listeners.
+    // Clean shutdown of all remaining slots, health probes, idle upstream pool, poller, and listeners.
     let end_now = now_ms()
+    close_all_health_probes(mut eng, mut poll)
     for s in 0u64..eng.slots.len() {
         close_slot(mut eng, mut poll, s, end_now)
     }
