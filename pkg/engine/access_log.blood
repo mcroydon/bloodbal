@@ -1,0 +1,116 @@
+/// Safe structured access log formatters (`json` and `combined`) with control-character sanitization.
+///
+/// Pure formatting inside `pkg/engine` — output delivery happens via caller callback in `app`,
+/// keeping `pkg/engine` free of `.Stdio`.
+namespace engine
+
+/// Completed or failed HTTP/1.1 exchange summary for access logging.
+@derive(Eq, Show)
+pub struct AccessLogEntry {
+    pub peer_ip: str
+    pub method: str
+    pub target: str
+    pub host: str
+    pub status: u16
+    pub bytes_sent: u64
+    pub latency_us: u64
+    pub pool: str
+    pub backend: str
+    pub reproxy: str
+}
+
+/// Appends `s` with control characters stripped (`< 0x20` / `>= 0x7F`) and `"`, `\` escaped.
+priv fn push_log_safe_str(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b >= 0x20u8 && b <= 0x7Eu8 {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Formats `entry` according to `format` (`None` returns empty string).
+pub fn format_access_log(entry: AccessLogEntry, format: proxy.AccessLogFormat) -> str {
+    match format {
+        .None => ""
+        .Json => {
+            let b = std.bytes.Bytes.with_capacity(256u64)
+            b.push_str("{\"peer\":\"")
+            push_log_safe_str(mut b, if entry.peer_ip.is_empty() { "-" } else { entry.peer_ip })
+            b.push_str("\",\"method\":\"")
+            push_log_safe_str(mut b, entry.method)
+            b.push_str("\",\"target\":\"")
+            push_log_safe_str(mut b, entry.target)
+            b.push_str("\",\"host\":\"")
+            push_log_safe_str(mut b, entry.host)
+            b.push_str("\",\"status\":")
+            b.push_u64(entry.status.to_u64())
+            b.push_str(",\"bytes\":")
+            b.push_u64(entry.bytes_sent)
+            b.push_str(",\"latency_us\":")
+            b.push_u64(entry.latency_us)
+            b.push_str(",\"pool\":\"")
+            push_log_safe_str(mut b, entry.pool)
+            b.push_str("\",\"backend\":\"")
+            push_log_safe_str(mut b, entry.backend)
+            b.push_str("\",\"reproxy\":\"")
+            push_log_safe_str(mut b, entry.reproxy)
+            b.push_str("\"}")
+            b.to_str() ?? ""
+        }
+        .Combined => {
+            let b = std.bytes.Bytes.with_capacity(256u64)
+            push_log_safe_str(mut b, if entry.peer_ip.is_empty() { "-" } else { entry.peer_ip })
+            b.push_str(" - \"")
+            push_log_safe_str(mut b, entry.method)
+            b.push_byte(' ')
+            push_log_safe_str(mut b, entry.target)
+            b.push_str(" HTTP/1.1\" ")
+            b.push_u64(entry.status.to_u64())
+            b.push_byte(' ')
+            b.push_u64(entry.bytes_sent)
+            b.push_byte(' ')
+            b.push_u64(entry.latency_us)
+            b.push_str("us pool=")
+            push_log_safe_str(mut b, if entry.pool.is_empty() { "-" } else { entry.pool })
+            b.push_str(" backend=")
+            push_log_safe_str(mut b, if entry.backend.is_empty() { "-" } else { entry.backend })
+            if !entry.reproxy.is_empty() {
+                b.push_str(" reproxy=")
+                push_log_safe_str(mut b, entry.reproxy)
+            }
+            b.to_str() ?? ""
+        }
+    }
+}
+
+test "structured access log formats JSON and combined safely stripping CRLF injection" {
+    let entry = AccessLogEntry {
+        peer_ip: "127.0.0.1",
+        method: "GET",
+        target: "/api/items?q=1\r\nforged",
+        host: "api.local",
+        status: 200u16,
+        bytes_sent: 512u64,
+        latency_us: 85u64,
+        pool: "app",
+        backend: "127.0.0.1:3001",
+        reproxy: "file",
+    }
+    let j = format_access_log(entry, .Json)
+    assert j.contains("\"method\":\"GET\"")
+    assert j.contains("\"status\":200")
+    assert j.contains("\"bytes\":512")
+    assert j.contains("\"latency_us\":85")
+    assert j.contains("\"reproxy\":\"file\"")
+    assert !j.contains("\r") && !j.contains("\n")
+
+    let c = format_access_log(entry, .Combined)
+    assert c.contains("127.0.0.1 - \"GET /api/items?q=1forged HTTP/1.1\" 200 512 85us pool=app backend=127.0.0.1:3001 reproxy=file")
+    assert !c.contains("\r") && !c.contains("\n")
+    assert format_access_log(entry, .None).is_empty()
+}

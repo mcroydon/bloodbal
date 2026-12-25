@@ -102,6 +102,10 @@ priv struct ConnSlot {
     resp_chunk_dec: h1.ChunkDecoder
     resp_any_bytes: bool
     resp_interim_count: u32
+    resp_status: u16
+    resp_bytes_sent: u64
+    exchange_start_ns: u64
+    reproxy_kind: str
 
     // Tunnel EOF tracking
     client_eof: bool
@@ -153,6 +157,10 @@ priv fn ConnSlot.empty() -> ConnSlot {
         resp_chunk_dec: h1.ChunkDecoder.new(h1.Limits.default()),
         resp_any_bytes: false,
         resp_interim_count: 0u32,
+        resp_status: 0u16,
+        resp_bytes_sent: 0u64,
+        exchange_start_ns: 0u64,
+        reproxy_kind: "",
         client_eof: false,
         upstream_eof: false,
     }
@@ -179,6 +187,7 @@ pub struct Engine {
     priv spool_seq: u64
     priv health_gen: u64
     priv health_probes: Vec<HealthProbe>
+    priv pending_logs: Vec<str>
     priv slots: Vec<ConnSlot>
     priv active_conns: u32
 }
@@ -208,6 +217,7 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
         spool_seq: 0u64,
         health_gen: 0u64,
         health_probes: [],
+        pending_logs: [],
         slots: [],
         active_conns: 0u32,
     }
@@ -455,8 +465,47 @@ priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) 
     }
 }
 
+/// Records a formatted access log line into `eng.pending_logs` if access logging is enabled.
+priv fn emit_access_log(mut eng: Engine, s: u64, status: u16, bytes_sent: u64) needs { std.sys.Clock } {
+    if eng.config.access_log == .None || eng.slots[s].is_admin {
+        return
+    }
+    let now_ns = std.sys.Clock.now()
+    let start_ns = eng.slots[s].exchange_start_ns
+    let lat_us = if start_ns > 0u64 && now_ns >= start_ns { (now_ns - start_ns) / 1000u64 } else { 0u64 }
+    let pidx = eng.slots[s].pool_idx.to_u64()
+    let bidx = eng.slots[s].backend_idx.to_u64()
+    let pool_name = if eng.slots[s].upstream_gen == eng.config_gen && pidx < eng.pools.len() {
+        eng.pools[pidx].name.clone()
+    } else {
+        ""
+    }
+    let backend_txt = if eng.slots[s].upstream_gen == eng.config_gen && pidx < eng.pools.len() && bidx < eng.pools[pidx].backends.len() {
+        backend_addr_text(eng.pools[pidx].backends[bidx].addr)
+    } else {
+        ""
+    }
+    let entry = AccessLogEntry {
+        peer_ip: eng.slots[s].peer.ip_text(),
+        method: eng.slots[s].req_method_str.clone(),
+        target: eng.slots[s].req_target.clone(),
+        host: eng.slots[s].req_host.clone(),
+        status,
+        bytes_sent,
+        latency_us: lat_us,
+        pool: move pool_name,
+        backend: move backend_txt,
+        reproxy: eng.slots[s].reproxy_kind.clone(),
+    }
+    let line = format_access_log(entry, eng.config.access_log)
+    if !line.is_empty() {
+        eng.pending_logs.push(move line)
+    }
+}
+
 /// Transitions slot `s` to flush a plain-text HTTP error response and close.
-priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, s: u64, status: u16, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, s: u64, status: u16, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    emit_access_log(mut eng, s, status, body.len())
     spool_close(mut eng.slots[s].req_spool)
     release_slot_resources(mut eng, mut poll, s, false, now)
     eng.stats.requests_failed = eng.stats.requests_failed + 1u64
@@ -471,7 +520,9 @@ priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, s: u64, status: u
 }
 
 /// Sends RFC 9110 §15.5.6 `405 Method Not Allowed` with mandatory `Allow` header and closes.
-priv fn fail_method_not_allowed(mut eng: Engine, mut poll: std.sys.Poller, s: u64, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn fail_method_not_allowed(mut eng: Engine, mut poll: std.sys.Poller, s: u64, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    emit_access_log(mut eng, s, 405u16, body.len())
+    spool_close(mut eng.slots[s].req_spool)
     release_slot_resources(mut eng, mut poll, s, false, now)
     eng.stats.requests_failed = eng.stats.requests_failed + 1u64
     eng.slots[s].c_tx.clear()
@@ -500,6 +551,10 @@ priv fn reset_for_next_request(mut eng: Engine, s: u64, now: u64) needs { std.sy
     eng.slots[s].attempt = 0u32
     eng.slots[s].resp_any_bytes = false
     eng.slots[s].resp_interim_count = 0u32
+    eng.slots[s].resp_status = 0u16
+    eng.slots[s].resp_bytes_sent = 0u64
+    eng.slots[s].exchange_start_ns = 0u64
+    eng.slots[s].reproxy_kind = ""
     eng.slots[s].phase = .ReadReqHead
     eng.slots[s].deadline_ms = now + eng.config.limits.idle_timeout_ms
 }
@@ -1018,6 +1073,11 @@ priv fn try_parse_request(
                                     return
                                 }
                                 // OPTIONS with Max-Forwards: 0 answered directly by proxy.
+                                eng.slots[s].req_method_str = "OPTIONS"
+                                eng.slots[s].req_target = std.bytes.to_str(head.target.slice(wire)) ?? "*"
+                                eng.slots[s].exchange_start_ns = std.sys.Clock.now()
+                                eng.slots[s].resp_status = 200u16
+                                eng.slots[s].resp_bytes_sent = 0u64
                                 eng.slots[s].c_tx.clear()
                                 eng.slots[s].c_tx.push_str("HTTP/1.1 200 OK\r\nAllow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS\r\nVia: ")
                                 eng.slots[s].c_tx.push_str(h1.format_via_hop(head.version, eng.config.pseudonym))
@@ -1116,6 +1176,10 @@ priv fn try_parse_request(
             eng.slots[s].req_method_str = move method_str
             eng.slots[s].req_target = move rewritten
             eng.slots[s].req_host = move host_str
+            eng.slots[s].exchange_start_ns = std.sys.Clock.now()
+            eng.slots[s].resp_status = 0u16
+            eng.slots[s].resp_bytes_sent = 0u64
+            eng.slots[s].reproxy_kind = ""
             eng.slots[s].req_version = head.version
             eng.slots[s].req_framing = head.framing
             eng.slots[s].req_keep_alive = head.keep_alive
@@ -1165,6 +1229,7 @@ priv fn finish_exchange(
     }
     release_slot_resources(mut eng, mut poll, s, pool_upstream, now)
     spool_close(mut eng.slots[s].req_spool)
+    emit_access_log(mut eng, s, eng.slots[s].resp_status, eng.slots[s].resp_bytes_sent)
     eng.stats.requests_completed = eng.stats.requests_completed + 1u64
 
     if eng.slots[s].req_keep_alive {
@@ -1196,6 +1261,7 @@ priv fn advance_resp_body(
             let take = if avail < remaining { avail } else { remaining }
             if take > 0u64 {
                 eng.slots[s].c_tx.push_bytes(eng.slots[s].u_rx.view_of()[0..take])
+                eng.slots[s].resp_bytes_sent = eng.slots[s].resp_bytes_sent + take
                 eng.slots[s].u_rx.consume(take)
                 let left = remaining - take
                 eng.slots[s].resp_relay = .Fixed { remaining: left }
@@ -1210,7 +1276,9 @@ priv fn advance_resp_body(
                 let step = eng.slots[s].resp_chunk_dec.decode(slice)
                 match step {
                     .Data { span, consumed } => {
-                        h1.write_chunk(mut eng.slots[s].c_tx, span.slice(slice))
+                        let dslice = span.slice(slice)
+                        eng.slots[s].resp_bytes_sent = eng.slots[s].resp_bytes_sent + dslice.len()
+                        h1.write_chunk(mut eng.slots[s].c_tx, dslice)
                         eng.slots[s].u_rx.consume(consumed)
                         continue
                     }
@@ -1235,6 +1303,7 @@ priv fn advance_resp_body(
             let avail = eng.slots[s].u_rx.len()
             if avail > 0u64 {
                 eng.slots[s].c_tx.push_bytes(eng.slots[s].u_rx.view_of()[0..avail])
+                eng.slots[s].resp_bytes_sent = eng.slots[s].resp_bytes_sent + avail
                 eng.slots[s].u_rx.consume(avail)
             }
             upstream_eof
@@ -1389,6 +1458,9 @@ priv fn try_parse_response(
                     match move opened {
                         .Ready { head: fhead, stream } => {
                             eng.stats.reproxy_files_served = eng.stats.reproxy_files_served + 1u64
+                            eng.slots[s].reproxy_kind = "file"
+                            eng.slots[s].resp_status = if eng.slots[s].req_range_hdr.is_empty() { 200u16 } else { 206u16 }
+                            eng.slots[s].resp_bytes_sent = stream.remaining
                             eng.slots[s].c_tx.push_bytes(fhead.view_of())
                             eng.slots[s].file_stream = stream
                             eng.slots[s].has_file = true
@@ -1422,6 +1494,7 @@ priv fn try_parse_response(
                     eng.slots[s].reproxy_host = move host
                     eng.slots[s].reproxy_port = port
                     eng.slots[s].reproxy_target = move path_and_query
+                    eng.slots[s].reproxy_kind = "url"
                     eng.stats.reproxy_urls_served = eng.stats.reproxy_urls_served + 1u64
                     start_upstream_attempt(mut eng, mut poll, s, .None, now)
                     return
@@ -1465,6 +1538,8 @@ priv fn try_parse_response(
                 eng.slots[s].client_eof = false
                 eng.slots[s].upstream_eof = false
                 eng.slots[s].phase = .Tunnel
+                eng.slots[s].resp_status = 101u16
+                emit_access_log(mut eng, s, 101u16, 0u64)
                 eng.stats.upgrades_tunneled = eng.stats.upgrades_tunneled + 1u64
                 let _ = flush_buf(eng.slots[s].client_fd, mut eng.slots[s].c_tx)
                 let _ = flush_buf(eng.slots[s].upstream_fd, mut eng.slots[s].u_tx)
@@ -1472,6 +1547,7 @@ priv fn try_parse_response(
             }
 
             // 3. Normal HTTP/1.1 response forwarding (always strip reproxy & hop-by-hop headers).
+            eng.slots[s].resp_status = head.status
             let client_keep_alive = eng.slots[s].req_keep_alive && !(head.framing == .UntilEof)
             eng.slots[s].req_keep_alive = client_keep_alive
             eng.slots[s].resp_keep_alive = head.keep_alive
@@ -1969,14 +2045,16 @@ priv fn sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, now: u64) need
 }
 
 /// Runs the single-poller HTTP/1.1 reverse proxy on `listener` (and optional `admin_listener`),
-/// polling `on_tick()` each slice for live config reloads or graceful drain shutdown.
-pub fn Engine.serve_with_control(
+/// polling `on_tick()` each slice for live config reloads or graceful drain shutdown, and
+/// emitting formatted access log lines via `on_log`.
+pub fn Engine.serve_full(
     mut eng: Engine,
     move listener: std.os.Fd,
     is_unix: bool,
     move admin_listener: Option<std.os.Fd>,
     drain_ms: u64,
     on_tick: () -> LoopAction,
+    on_log: (str) -> (),
 ) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
     let nb = try std.sys.Net.set_nonblocking(listener, true)
     let raw_listener = std.os.into_raw(move listener)
@@ -2097,6 +2175,22 @@ pub fn Engine.serve_with_control(
             }
         }
         sweep_timeouts(mut eng, mut poll, now_ms())
+        if !eng.pending_logs.is_empty() {
+            let batch = move eng.pending_logs
+            eng.pending_logs = []
+            for line in move batch {
+                on_log(line)
+            }
+        }
+    }
+
+    // Flush any remaining access log lines before shutdown.
+    if !eng.pending_logs.is_empty() {
+        let batch = move eng.pending_logs
+        eng.pending_logs = []
+        for line in move batch {
+            on_log(line)
+        }
     }
 
     // Clean shutdown of all remaining slots, health probes, idle upstream pool, poller, and listeners.
@@ -2130,6 +2224,19 @@ pub fn Engine.serve_with_control(
 }
 
 /// Runs the single-poller HTTP/1.1 reverse proxy on `listener` (and optional `admin_listener`)
+/// with `on_tick()` control and no access log sink.
+pub fn Engine.serve_with_control(
+    mut eng: Engine,
+    move listener: std.os.Fd,
+    is_unix: bool,
+    move admin_listener: Option<std.os.Fd>,
+    drain_ms: u64,
+    on_tick: () -> LoopAction,
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+    eng.serve_full(move listener, is_unix, move admin_listener, drain_ms, on_tick) { _ => () }?
+}
+
+/// Runs the single-poller HTTP/1.1 reverse proxy on `listener` (and optional `admin_listener`)
 /// until `should_stop()` returns true and all active in-flight connections drain (or `drain_ms` elapses).
 pub fn Engine.serve_with_admin(
     mut eng: Engine,
@@ -2155,19 +2262,22 @@ pub fn Engine.serve_listener(
     eng.serve_with_admin(move listener, is_unix, .None, drain_ms, should_stop)?
 }
 
-/// Binds `eng.config.listen` (and optional `eng.config.admin`) and serves with `on_tick` control.
-pub fn Engine.serve_controlled(
+/// Binds `eng.config.listen` (and optional `eng.config.admin`) and serves with `on_tick` and `on_log`.
+pub fn Engine.serve_controlled_with_log(
     mut eng: Engine,
     drain_ms: u64,
+    reuse_port: bool,
     on_tick: () -> LoopAction,
+    on_log: (str) -> (),
 ) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
     let admin_fd: Option<std.os.Fd> = match eng.config.admin {
         .Some(.Tcp { addr }) => .Some(std.sys.Net.listen(addr, std.sys.ListenOptions {})?)
         .Some(.Unix { path, mode }) => .Some(std.sys.Unix.listen_with_mode(path, 64i32, mode)?)
         .None => .None
     }
+    let listen_opts = std.sys.ListenOptions { reuse_addr: true, reuse_port, backlog: 128i32 }
     let listen_res = match eng.config.listen {
-        .Tcp { addr } => try std.sys.Net.listen(addr, std.sys.ListenOptions {})
+        .Tcp { addr } => try std.sys.Net.listen(addr, listen_opts)
         .Unix { path, mode } => try std.sys.Unix.listen_with_mode(path, 128i32, mode)
     }
     let is_unix = match eng.config.listen {
@@ -2175,7 +2285,7 @@ pub fn Engine.serve_controlled(
         .Tcp { addr: _ } => false
     }
     match move listen_res {
-        .Ok(listener) => eng.serve_with_control(move listener, is_unix, move admin_fd, drain_ms, on_tick)?
+        .Ok(listener) => eng.serve_full(move listener, is_unix, move admin_fd, drain_ms, on_tick, on_log)?
         .Err(e) => {
             if move admin_fd is .Some(af) {
                 std.sys.Net.close_quiet(move af)
@@ -2183,6 +2293,15 @@ pub fn Engine.serve_controlled(
             fail e
         }
     }
+}
+
+/// Binds `eng.config.listen` (and optional `eng.config.admin`) and serves with `on_tick` control.
+pub fn Engine.serve_controlled(
+    mut eng: Engine,
+    drain_ms: u64,
+    on_tick: () -> LoopAction,
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+    eng.serve_controlled_with_log(drain_ms, false, on_tick) { _ => () }?
 }
 
 /// Binds `eng.config.listen` (and optional `eng.config.admin`) and serves until `should_stop()` fires.

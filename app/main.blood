@@ -16,6 +16,8 @@ pub struct Args {
     allow_non_loopback: bool,
     @cli.Command(help: "Graceful shutdown drain timeout in milliseconds", default: "5000")
     drain_ms: u64,
+    @cli.Command(help: "Access log format: none, json, or combined", default: "")
+    access_log: str,
     @cli.Command(help: "Validate configuration and exit", default: "false")
     check_config: bool,
     @cli.Command(help: "Launch interactive pkg/tui live dashboard against --admin", default: "false")
@@ -29,15 +31,21 @@ pub fn load_config(a: Args) -> proxy.Config needs { std.sys.Fs } fails { proxy.C
         let cfg = proxy.Config.from_toml(text)?
         if !a.admin.is_empty() {
             cfg.admin = .Some(proxy.parse_listen_addr(a.admin)?)
-            proxy.Config.validate(cfg)?
         }
+        if !a.access_log.is_empty() {
+            cfg.access_log = proxy.parse_access_log_format(a.access_log)?
+        }
+        proxy.Config.validate(cfg)?
         cfg
     } else if !a.upstream.is_empty() {
         let cfg = proxy.Config.zero_config(a.listen, a.upstream, a.allow_non_loopback)?
         if !a.admin.is_empty() {
             cfg.admin = .Some(proxy.parse_listen_addr(a.admin)?)
-            proxy.Config.validate(cfg)?
         }
+        if !a.access_log.is_empty() {
+            cfg.access_log = proxy.parse_access_log_format(a.access_log)?
+        }
+        proxy.Config.validate(cfg)?
         cfg
     } else {
         fail proxy.ConfigError.new("pass --config FILE or --upstream HOST:PORT")
@@ -102,7 +110,7 @@ pub fn main() -> u8 needs {
 
         std.sys.Stdio.eprintln("$summary")
         let stats = provide { LoopbackPeer } {
-            eng.serve_controlled(parsed.drain_ms) { =>
+            eng.serve_controlled_with_log(parsed.drain_ms, false, { =>
                 match std.sys.Signals.try_recv(signals) ?? .None {
                     .Some(.Int) | .Some(.Term) => engine.LoopAction.DrainAndStop
                     .Some(.Hup) => {
@@ -133,6 +141,8 @@ pub fn main() -> u8 needs {
                     }
                     _ => engine.LoopAction.Continue
                 }
+            }) { line =>
+                std.sys.Stdio.write_out("$line\n") ?? ()
             }?
         }
         std.sys.Stdio.eprintln(

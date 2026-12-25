@@ -26,6 +26,27 @@ pub enum LoadBalance {
     Ewma
 }
 
+/// Structured access log output format.
+@derive(Eq, Show, Copy)
+pub enum AccessLogFormat {
+    None
+    Json
+    Combined
+}
+
+/// Parses an access log format string (`"none"`, `"json"`, or `"combined"`).
+pub fn parse_access_log_format(raw: str) -> AccessLogFormat fails { ConfigError } {
+    if raw.is_empty() || raw == "none" {
+        .None
+    } else if raw == "json" {
+        .Json
+    } else if raw == "combined" {
+        .Combined
+    } else {
+        fail ConfigError.new("invalid access_log format '$raw' (expected none, json, or combined)")
+    }
+}
+
 /// One upstream backend server inside a pool.
 @derive(Eq, Show)
 pub struct BackendConfig {
@@ -99,6 +120,7 @@ pub struct Config {
     pub admin: Option<ListenAddr> = .None
     pub allow_non_loopback: bool = false
     pub pseudonym: str = "bloodbal"
+    pub access_log: AccessLogFormat = .None
     pub proxy_protocol: bool = false
     pub trusted_proxies: Vec<str> = []
     pub allow_cidrs: Vec<str> = []
@@ -415,6 +437,7 @@ pub fn Config.from_toml(text: str) -> Config fails { ConfigError } {
     }
     let allow_non_loopback = doc.get_bool("allow_non_loopback") ?? false
     let pseudonym = doc.get_str("pseudonym") ?? "bloodbal"
+    let access_log = parse_access_log_format(doc.get_str("access_log") ?? "none")?
     let proxy_protocol = doc.get_bool("proxy_protocol") ?? false
     let trusted_proxies = toml_str_list(doc, "trusted_proxies")?
     let allow_cidrs = toml_str_list(doc, "allow_cidrs")?
@@ -554,6 +577,7 @@ pub fn Config.from_toml(text: str) -> Config fails { ConfigError } {
         admin: move admin,
         allow_non_loopback,
         pseudonym: move pseudonym,
+        access_log,
         proxy_protocol,
         trusted_proxies: move trusted_proxies,
         allow_cidrs: move allow_cidrs,
