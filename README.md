@@ -34,8 +34,8 @@ A strict, pure-Blood HTTP/1.1 reverse proxy and internal reproxy in the spirit o
 
 - [`pkg/h1`](pkg/h1/) (`caps: []`) — Pure sans-I/O RFC 9112 / RFC 9110 HTTP/1.1 parser, chunked codec, hop-by-hop header hygiene, and serializer.
 - [`pkg/proxy`](pkg/proxy/) (`caps: []`) — Routing, CIDR ACLs, upstream pools & load balancing, health checks, Perlbal `X-Reproxy-URL` / `X-Reproxy-File`, HAProxy PROXY protocol v1/v2, and TOML config.
-- [`pkg/engine`](pkg/engine/) (`caps: [.Clock, .Fs, .Net]`) — Non-blocking single-poller (`std.sys.Poll`) dual-socket reactor, keep-alive pooling, bounded slow-client request buffering, `sendfile` reproxy, blind `Upgrade` splice, live `SIGHUP` hot-reload, and live loopback E2E + RFC 9112 conformance tests.
-- [`app`](app/) (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]`) — `bloodbal` CLI binary (zero-config mode + TOML config, `SIGHUP` hot-reload, graceful `SIGINT`/`SIGTERM` drain, and interactive `pkg/tui` `--top` live dashboard).
+- [`pkg/engine`](pkg/engine/) (`caps: [.Clock, .Fs, .Net]`) — Non-blocking single-poller (`std.sys.Poll`) dual-socket reactor, keep-alive pooling, active background HTTP/TCP health checks, slow-client upload disk spooling, `sendfile` reproxy, blind `Upgrade` splice, structured access logging, live `SIGHUP` / `POST /reload` hot-reload, and live loopback E2E + RFC 9112 conformance tests.
+- [`app`](app/) (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]`) — `bloodbal` CLI binary (zero-config mode + TOML config, `--workers N` `SO_REUSEPORT` scaling, `--access-log`, `SIGHUP` hot-reload, graceful `SIGINT`/`SIGTERM` drain, and interactive `pkg/tui` `--top` live dashboard).
 - [`docs/decisions`](docs/decisions/) — Architecture Decision Records (`ADR-0001` onward).
 - [`docs/rfc-matrix.md`](docs/rfc-matrix.md) — RFC 9110 / RFC 9112 requirement traceability matrix.
 
@@ -48,10 +48,10 @@ blood pkg fetch
 blood build bloodbal.main --opt 3 --lto thin -o target/bloodbal
 ```
 
-Run in zero-config mode (with optional Perlbal-style live admin & Prometheus `/metrics`):
+Run in zero-config mode (with optional multi-worker scaling, structured access logs, and live admin):
 
 ```sh
-./target/bloodbal --listen 127.0.0.1:8080 --upstream 127.0.0.1:3000 --admin 127.0.0.1:9090
+./target/bloodbal --listen 127.0.0.1:8080 --upstream 127.0.0.1:3000 --admin 127.0.0.1:9090 --workers 4 --access-log json
 ```
 
 Or with a full TOML config (see [examples/bloodbal.toml](examples/bloodbal.toml)):
@@ -69,12 +69,13 @@ Always restricted to loopback TCP or a `0o600` Unix domain socket:
 - `GET /metrics` — Prometheus text exposition (`0.0.4`)
 - `POST /pools/<name>/<idx>/drain` / `undrain` — Drain or restore a backend without dropping in-flight traffic
 - `POST /pools/<name>/<idx>/weight/<w>` — Adjust backend weight live
+- `POST /reload` — Trigger live configuration reload across all workers (same as `SIGHUP`)
 
 Attach the interactive `pkg/tui` live dashboard to a running instance:
 
 ```sh
 ./target/bloodbal --top --admin 127.0.0.1:9090
-# Keys: [j/k or ↑/↓] select backend, [d] drain/undrain, [+/-] weight, [r] refresh, [q] quit
+# Keys: [j/k or ↑/↓] select  [f] pool filter  [d] drain  [+/-] weight  [R] reload  [r] refresh  [q] quit
 ```
 
 Reload a TOML config file live without dropping in-flight connections:

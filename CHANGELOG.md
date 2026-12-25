@@ -4,7 +4,11 @@ All notable changes to `bloodbal` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`0.y.z` while Blood is pre-1.0).
 
-## [Unreleased] — Targeting `v0.2.0`
+## [Unreleased]
+
+## [0.2.0] — 2026-12-25
+
+Built and verified on **Blood `0.0.23`**.
 
 ### Added
 - `ROADMAP.md`, `CHANGELOG.md`, and `.github/workflows/release.yml` for automated `macos-arm64` / `linux-x86_64` release binaries on `v*` tags.

@@ -1,6 +1,6 @@
 Package {
     name: "bloodbal"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodbal.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]

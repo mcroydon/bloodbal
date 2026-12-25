@@ -9,12 +9,12 @@
 - Zero-config CLI + TOML config, `SIGHUP` live config hot-reload, Perlbal-style admin plane (`/status`, `/pools`, `/metrics`, live drain/weight), and interactive `pkg/tui` `--top` dashboard (`app`).
 - 38-probe RFC 9112/9110 black-box conformance harness, 512-seed fuzz/property tests, native `blood bench` microbenchmarks, and automated CI + weekly Blood toolchain bump workflow.
 
-## In Progress (`v0.2.0`)
+## Shipped (`v0.2.0`)
 - **Active background health checks**: Non-blocking periodic HTTP (`GET /healthz`) and TCP connect probes inside `Engine`'s `std.sys.Poll` reactor with configurable intervals, timeouts, and healthy/unhealthy thresholds.
-- **Slow-client upload disk spooling**: Spill buffered request bodies larger than `buffer_threshold_bytes` (up to `max_body_bytes`) to private `0o600` temp files and stream via `sendfile` to upstreams with guaranteed cleanup.
+- **Slow-client upload disk spooling**: Spills buffered request bodies larger than `buffer_threshold_bytes` (up to `max_body_bytes`) to private `0o600` unlinked temp files and streams via `sendfile` to upstreams with guaranteed cleanup.
 - **Structured access logging**: Optional JSON-lines and combined-format access logs (`--access-log none|json|combined` or `access_log` in TOML) with safe escaping and zero extra capabilities in `pkg/engine`.
-- **Multi-worker scaling (`--workers N`)**: Multi-core TCP scaling via `SO_REUSEPORT` / parallel reactor workers (`std.tasks.PoolTasks`).
-- **`--top` TUI upgrades & `POST /reload`**: Live RPS and EWMA sparkline history, pool filter cycling (`f`), active health badges, and one-key live config reload (`R` → `POST /reload`).
+- **Multi-worker scaling (`--workers N`)**: Multi-core TCP scaling via `SO_REUSEPORT` parallel reactor workers (`std.tasks.PoolTasks`).
+- **`--top` TUI upgrades & `POST /reload`**: Live RPS and EWMA sparkline history, pool filter cycling (`f`), active health badges, `SPOOLED` KPI, and one-key live config reload (`R` → `POST /reload`).
 - **Release binaries**: Automated GitHub Releases workflow attaching `macos-arm64` and `linux-x86_64` binaries and SHA256 checksums on `v*` tags.
 
 ## Planned (`v0.3.0+`)
