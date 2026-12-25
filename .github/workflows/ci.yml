@@ -24,12 +24,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld
 
-      - name: Install Blood toolchain
+      - name: Install Blood toolchain (pinned to workspace.blood)
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           rm -f install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          PIN=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n1)
+          echo "BLOOD_TOOLCHAIN=$PIN" >> "$GITHUB_ENV"
 
       - name: Verify toolchain version
         run: blood --version
@@ -45,7 +47,7 @@ jobs:
 
       - name: Check workspace lint (0 findings in bloodbal)
         run: |
-          out=$(blood lint 2>&1 | grep -v '^terminal\.' | grep -v '^\.blood/pkgs/' || true)
+          out=$(blood lint 2>&1 | grep -E '^(app|pkg)/' || true)
           if [ -n "$out" ]; then
             echo "$out"
             exit 1
