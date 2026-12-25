@@ -342,35 +342,81 @@ priv fn is_valid_port_bytes(b: [u8]) -> bool {
     }
 }
 
-/// Accumulated semantic state extracted while scanning header lines.
-priv struct HeaderScanState {
-    headers: Vec<Header>
+/// Accumulated semantic state extracted while scanning header lines (zero-alloc Copy).
+@derive(Copy)
+priv struct HeaderScanMeta {
     host: Option<Span>
     content_length: Option<u64>
     has_transfer_encoding: bool
     conn_close: bool
     conn_keep_alive: bool
     conn_upgrade: bool
+    has_custom_connection: bool
     has_upgrade_header: bool
     expects_continue: bool
     head_end: u64
 }
 
+@derive(Copy)
 priv enum HeadersParse {
-    Complete { state: HeaderScanState }
+    Complete { state: HeaderScanMeta }
     Incomplete
     Error { err: ParseError }
 }
 
-/// Parses `*(field-line CRLF) CRLF` starting at `start`, enforcing RFC 9112 §5 & §6.3.
-priv fn parse_headers(buf: [u8], start: u64, limits: Limits, is_request: bool) -> HeadersParse {
-    let headers: Vec<Header> = []
+/// Inspects a `Connection:` header value in one pass: sets close/keep-alive/upgrade flags
+/// and returns `true` if any non-standard connection-nominated token is present.
+priv fn scan_connection_tokens(value: [u8]) -> (bool, bool, bool, bool) {
+    let n = value.len()
+    let has_close = false
+    let has_ka = false
+    let has_up = false
+    let has_custom = false
+    loop (pos: u64 = 0u64) {
+        if pos >= n {
+            break (has_close, has_ka, has_up, has_custom)
+        }
+        let comma = loop (i: u64 = pos) {
+            if i >= n || value[i] == ',' { break i }
+            continue(i + 1u64)
+        }
+        let start = loop (i: u64 = pos) {
+            if i >= comma || !is_ows(value[i]) { break i }
+            continue(i + 1u64)
+        }
+        let end = loop (i: u64 = comma) {
+            if i <= start || !is_ows(value[i - 1u64]) { break i }
+            continue(i - 1u64)
+        }
+        if end > start {
+            let tok = value[start..end]
+            if eq_ignore_ascii_case_str(tok, "keep-alive") {
+                has_ka = true
+            } else if eq_ignore_ascii_case_str(tok, "close") {
+                has_close = true
+            } else if eq_ignore_ascii_case_str(tok, "upgrade") {
+                has_up = true
+            } else {
+                has_custom = true
+            }
+        }
+        if comma >= n {
+            break (has_close, has_ka, has_up, has_custom)
+        }
+        continue(comma + 1u64)
+    }
+}
+
+/// Parses `*(field-line CRLF) CRLF` starting at `start` into caller-supplied `headers`, enforcing RFC 9112 §5 & §6.3.
+priv fn parse_headers_into(buf: [u8], start: u64, limits: Limits, is_request: bool, mut headers: Vec<Header>) -> HeadersParse {
+    headers.clear()
     let host: Option<Span> = .None
     let content_length: Option<u64> = .None
     let has_te = false
     let conn_close = false
     let conn_keep_alive = false
     let conn_upgrade = false
+    let has_custom_connection = false
     let has_upgrade_header = false
     let expects_continue = false
 
@@ -383,14 +429,14 @@ priv fn parse_headers(buf: [u8], start: u64, limits: Limits, is_request: bool) -
                 // Empty line marks end of header section.
                 if line_end == pos {
                     break .Complete {
-                        state: HeaderScanState {
-                            headers: move headers,
+                        state: HeaderScanMeta {
                             host,
                             content_length,
                             has_transfer_encoding: has_te,
                             conn_close,
                             conn_keep_alive,
                             conn_upgrade,
+                            has_custom_connection,
                             has_upgrade_header,
                             expects_continue,
                             head_end: next,
@@ -474,15 +520,11 @@ priv fn parse_headers(buf: [u8], start: u64, limits: Limits, is_request: bool) -
                     }
                     has_te = true
                 } else if eq_ignore_ascii_case_str(name_bytes, "connection") {
-                    if header_has_token(val_bytes, "close") {
-                        conn_close = true
-                    }
-                    if header_has_token(val_bytes, "keep-alive") {
-                        conn_keep_alive = true
-                    }
-                    if header_has_token(val_bytes, "upgrade") {
-                        conn_upgrade = true
-                    }
+                    let (c_cl, c_ka, c_up, c_cu) = scan_connection_tokens(val_bytes)
+                    if c_cl { conn_close = true }
+                    if c_ka { conn_keep_alive = true }
+                    if c_up { conn_upgrade = true }
+                    if c_cu { has_custom_connection = true }
                 } else if eq_ignore_ascii_case_str(name_bytes, "upgrade") {
                     if !val_bytes.is_empty() {
                         has_upgrade_header = true
@@ -502,8 +544,8 @@ priv fn parse_headers(buf: [u8], start: u64, limits: Limits, is_request: bool) -
     }
 }
 
-/// Parses an HTTP/1.1 request head (`request-line` + headers + empty CRLF) from `buf`.
-pub fn parse_request_head(buf: [u8], limits: Limits) -> RequestParse {
+/// Zero-allocation HTTP/1.1 request head parser writing header spans into caller-supplied `headers`.
+pub fn parse_request_head_into(buf: [u8], limits: Limits, mut headers: Vec<Header>) -> RequestMetaParse {
     if buf.is_empty() {
         return .Incomplete
     }
@@ -565,7 +607,7 @@ pub fn parse_request_head(buf: [u8], limits: Limits) -> RequestParse {
         .Err(err) => return .Error { err }
     }
 
-    let st = match parse_headers(buf, headers_start, limits, true) {
+    let st = match parse_headers_into(buf, headers_start, limits, true, mut headers) {
         .Incomplete => return .Incomplete
         .Error { err } => return .Error { err }
         .Complete { state } => state
@@ -619,26 +661,50 @@ pub fn parse_request_head(buf: [u8], limits: Limits) -> RequestParse {
     }
 
     .Complete {
-        head: RequestHead {
+        meta: RequestHeadMeta {
             method,
             method_span,
             target: target_span,
             target_form,
             version,
-            headers: move st.headers,
             host: resolved_host,
             framing,
             keep_alive,
             expects_continue: version == .Http11 && st.expects_continue,
             has_upgrade: st.conn_upgrade && st.has_upgrade_header,
+            has_custom_connection: st.has_custom_connection,
             head_len: st.head_end,
         }
     }
 }
 
-/// Parses an HTTP/1.1 response head (`status-line` + headers + empty CRLF) from `buf`.
-/// `req_method` is required by RFC 9112 §6.3 to enforce zero-length body for `HEAD` responses.
-pub fn parse_response_head(buf: [u8], req_method: Method, limits: Limits) -> ResponseParse {
+/// Parses an HTTP/1.1 request head (`request-line` + headers + empty CRLF) from `buf`.
+pub fn parse_request_head(buf: [u8], limits: Limits) -> RequestParse {
+    let headers: Vec<Header> = []
+    match parse_request_head_into(buf, limits, mut headers) {
+        .Incomplete => .Incomplete
+        .Error { err } => .Error { err }
+        .Complete { meta } => .Complete {
+            head: RequestHead {
+                method: meta.method,
+                method_span: meta.method_span,
+                target: meta.target,
+                target_form: meta.target_form,
+                version: meta.version,
+                headers: move headers,
+                host: meta.host,
+                framing: meta.framing,
+                keep_alive: meta.keep_alive,
+                expects_continue: meta.expects_continue,
+                has_upgrade: meta.has_upgrade,
+                head_len: meta.head_len,
+            }
+        }
+    }
+}
+
+/// Zero-allocation HTTP/1.1 response head parser writing header spans into caller-supplied `headers`.
+pub fn parse_response_head_into(buf: [u8], req_method: Method, limits: Limits, mut headers: Vec<Header>) -> ResponseMetaParse {
     if buf.is_empty() {
         return .Incomplete
     }
@@ -646,7 +712,6 @@ pub fn parse_response_head(buf: [u8], req_method: Method, limits: Limits) -> Res
     let (line_end, headers_start) = match line {
         .NeedMore => return .Incomplete
         .Bad { err } => {
-            // RFC 9112 §3: An oversized request-line (before the first CRLF) returns 414 URI Too Long.
             if err.kind == .HeadTooLarge {
                 return .Error { err: ParseError.new(.UriTooLong, err.offset) }
             }
@@ -686,7 +751,7 @@ pub fn parse_response_head(buf: [u8], req_method: Method, limits: Limits) -> Res
         Span.new(13, line_end)
     }
 
-    let st = match parse_headers(buf, headers_start, limits, false) {
+    let st = match parse_headers_into(buf, headers_start, limits, false, mut headers) {
         .Incomplete => return .Incomplete
         .Error { err } => return .Error { err }
         .Complete { state } => state
@@ -717,15 +782,37 @@ pub fn parse_response_head(buf: [u8], req_method: Method, limits: Limits) -> Res
     }
 
     .Complete {
-        head: ResponseHead {
+        meta: ResponseHeadMeta {
             version,
             status: status_val,
             reason: reason_span,
-            headers: move st.headers,
             framing,
             keep_alive,
             is_upgrade: status_val == 101u16,
+            has_custom_connection: st.has_custom_connection,
             head_len: st.head_end,
+        }
+    }
+}
+
+/// Parses an HTTP/1.1 response head (`status-line` + headers + empty CRLF) from `buf`.
+/// `req_method` is required by RFC 9112 §6.3 to enforce zero-length body for `HEAD` responses.
+pub fn parse_response_head(buf: [u8], req_method: Method, limits: Limits) -> ResponseParse {
+    let headers: Vec<Header> = []
+    match parse_response_head_into(buf, req_method, limits, mut headers) {
+        .Incomplete => .Incomplete
+        .Error { err } => .Error { err }
+        .Complete { meta } => .Complete {
+            head: ResponseHead {
+                version: meta.version,
+                status: meta.status,
+                reason: meta.reason,
+                headers: move headers,
+                framing: meta.framing,
+                keep_alive: meta.keep_alive,
+                is_upgrade: meta.is_upgrade,
+                head_len: meta.head_len,
+            }
         }
     }
 }

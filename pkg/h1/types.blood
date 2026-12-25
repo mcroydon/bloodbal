@@ -263,6 +263,52 @@ pub struct ResponseHead {
     pub head_len: u64
 }
 
+/// Copy-only metadata from a parsed HTTP/1.1 request head (headers written into caller's scratch `Vec<Header>`).
+@derive(Eq, Show, Copy)
+pub struct RequestHeadMeta {
+    pub method: Method
+    pub method_span: Span
+    pub target: Span
+    pub target_form: TargetForm
+    pub version: Version
+    pub host: Option<Span>
+    pub framing: BodyFraming
+    pub keep_alive: bool
+    pub expects_continue: bool
+    pub has_upgrade: bool
+    pub has_custom_connection: bool
+    pub head_len: u64
+}
+
+/// Copy-only metadata from a parsed HTTP/1.1 response head (headers written into caller's scratch `Vec<Header>`).
+@derive(Eq, Show, Copy)
+pub struct ResponseHeadMeta {
+    pub version: Version
+    pub status: u16
+    pub reason: Span
+    pub framing: BodyFraming
+    pub keep_alive: bool
+    pub is_upgrade: bool
+    pub has_custom_connection: bool
+    pub head_len: u64
+}
+
+/// Result of zero-allocation `parse_request_head_into`.
+@derive(Eq, Show, Copy)
+pub enum RequestMetaParse {
+    Complete { meta: RequestHeadMeta }
+    Incomplete
+    Error { err: ParseError }
+}
+
+/// Result of zero-allocation `parse_response_head_into`.
+@derive(Eq, Show, Copy)
+pub enum ResponseMetaParse {
+    Complete { meta: ResponseHeadMeta }
+    Incomplete
+    Error { err: ParseError }
+}
+
 /// Result of attempting to parse an HTTP/1.1 request head from a buffer prefix.
 @derive(Eq, Show)
 pub enum RequestParse {

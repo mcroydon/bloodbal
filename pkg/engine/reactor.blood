@@ -64,6 +64,7 @@ priv struct ConnSlot {
     file_stream: FileStream
     has_file: bool
     peer: proxy.PeerIdentity
+    peer_ip_str: str
     trusted_peer: bool
     deadline_ms: u64
 
@@ -74,6 +75,8 @@ priv struct ConnSlot {
     // Upstream socket buffers
     u_rx: std.bytes.Bytes
     u_tx: std.bytes.Bytes
+    u_tx_ready: bool
+    u_tx_sent: u64
 
     // Current HTTP exchange metadata
     req_method: h1.Method
@@ -133,12 +136,15 @@ priv fn ConnSlot.empty() -> ConnSlot {
         file_stream: FileStream { fd: -1i32, offset: 0u64, remaining: 0u64 },
         has_file: false,
         peer: .Unknown,
+        peer_ip_str: "",
         trusted_peer: false,
         deadline_ms: 0u64,
         c_rx: std.bytes.Bytes.new(),
         c_tx: std.bytes.Bytes.new(),
         u_rx: std.bytes.Bytes.new(),
         u_tx: std.bytes.Bytes.new(),
+        u_tx_ready: false,
+        u_tx_sent: 0u64,
         req_method: .Get,
         req_method_str: "",
         req_target: "",
@@ -204,6 +210,9 @@ pub struct Engine {
     priv pending_logs: Vec<str>
     priv slots: Vec<ConnSlot>
     priv up_fd_owner: Vec<i64>
+    priv scratch_headers: Vec<h1.Header>
+    priv via_11_line: str
+    priv via_10_line: str
     priv tick_ns: u64
     priv active_conns: u32
     priv admin_conns: u32
@@ -222,6 +231,8 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
             pools.push(proxy.UpstreamPool.from_config(pc))
         }
     }
+    let via_11_line = "Via: 1.1 ${config.pseudonym}\r\n"
+    let via_10_line = "Via: 1.0 ${config.pseudonym}\r\n"
     Engine {
         config: move config,
         peer_policy: move peer_policy,
@@ -239,6 +250,9 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
         pending_logs: [],
         slots: [],
         up_fd_owner: [],
+        scratch_headers: Vec.with_capacity(64u64),
+        via_11_line: move via_11_line,
+        via_10_line: move via_10_line,
         tick_ns: 0u64,
         active_conns: 0u32,
         admin_conns: 0u32,
@@ -321,6 +335,8 @@ pub fn Engine.reload_config(mut eng: Engine, move config: proxy.Config) needs { 
     }
 
     eng.idle_pool.close_all()
+    eng.via_11_line = "Via: 1.1 ${config.pseudonym}\r\n"
+    eng.via_10_line = "Via: 1.0 ${config.pseudonym}\r\n"
     eng.config = move config
     eng.peer_policy = move peer_policy
     eng.router = move router
@@ -486,12 +502,48 @@ priv fn flush_buf(fd: i32, mut buf: std.bytes.Bytes) -> IoStep needs { std.sys.N
     let _ = std.os.into_raw(move f)
     match st {
         .Moved { bytes } => {
-            if bytes > 0u64 {
+            if bytes >= buf.len() {
+                buf.clear()
+            } else if bytes > 0u64 {
                 buf.consume(bytes)
             }
             .Moved { bytes }
         }
         other => other
+    }
+}
+
+/// Flushes `buf[start_off..]` to `fd` without shifting `buf` (zero memmove + preserves `u_tx` for stale retry).
+priv fn flush_buf_from(fd: i32, buf: std.bytes.Bytes, start_off: u64) -> IoStep needs { std.sys.Net } {
+    if start_off >= buf.len() {
+        return .Moved { bytes: 0u64 }
+    }
+    let f = std.os.from_raw(fd)
+    let st: IoStep = loop (sent: u64 = start_off) {
+        if sent >= buf.len() {
+            break .Moved { bytes: sent - start_off }
+        }
+        let step: IoStep = try {
+            let n = std.sys.Net.send_from(f, buf, sent)?
+            if n == 0u64 { .Blocked } else { .Moved { bytes: n } }
+        } catch {
+            err => step_of_io_err(err)
+        }
+        match step {
+            .Moved { bytes } => continue(sent + bytes)
+            .Blocked => break if sent > start_off { .Moved { bytes: sent - start_off } } else { .Blocked }
+            _ => break .Failed
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    st
+}
+
+priv fn consume_bytes(mut buf: std.bytes.Bytes, n: u64) {
+    if n >= buf.len() {
+        buf.clear()
+    } else if n > 0u64 {
+        buf.consume(n)
     }
 }
 
@@ -584,6 +636,9 @@ priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) 
     eng.slots[s].c_tx.clear()
     eng.slots[s].u_rx.clear()
     eng.slots[s].u_tx.clear()
+    eng.slots[s].u_tx_ready = false
+    eng.slots[s].u_tx_sent = 0u64
+    eng.slots[s].peer_ip_str = ""
     eng.slots[s].req_body.clear()
     release_slot_spool(mut eng, s)
     eng.slots[s].req_fwd_headers.clear()
@@ -676,6 +731,9 @@ priv fn fail_method_not_allowed(mut eng: Engine, mut poll: std.sys.Poller, s: u6
 priv fn reset_for_next_request(mut eng: Engine, s: u64, now: u64) needs { std.sys.Fs } {
     eng.slots[s].u_rx.clear()
     eng.slots[s].u_tx.clear()
+    eng.slots[s].u_tx_ready = false
+    eng.slots[s].u_tx_sent = 0u64
+    eng.slots[s].peer_ip_str = ""
     eng.slots[s].req_body.clear()
     release_slot_spool(mut eng, s)
     eng.slots[s].req_fwd_headers.clear()
@@ -722,8 +780,9 @@ priv fn sync_interests(mut eng: Engine, mut poll: std.sys.Poller, s: u64) needs 
             _ => false
         }
         let has_spool_left = eng.slots[s].req_spool.active && eng.slots[s].req_spool.send_offset < eng.slots[s].req_spool.len
+        let has_utx_left = eng.slots[s].u_tx_sent < eng.slots[s].u_tx.len()
         let want_u_write = phase == .ConnectUpstream
-            || (phase == .SendUpstream && (!eng.slots[s].u_tx.is_empty() || has_spool_left))
+            || (phase == .SendUpstream && (has_utx_left || has_spool_left))
             || (phase == .Tunnel && !eng.slots[s].u_tx.is_empty())
         let want_u: u8 = (if want_u_read { INTEREST_R } else { 0u8 }) | (if want_u_write { INTEREST_W } else { 0u8 })
 
@@ -733,7 +792,12 @@ priv fn sync_interests(mut eng: Engine, mut poll: std.sys.Poller, s: u64) needs 
 
 /// Builds the serialized HTTP/1.1 request in `u_tx` for either normal upstream or `X-Reproxy-URL`.
 priv fn build_upstream_request(mut eng: Engine, s: u64) {
+    if eng.slots[s].u_tx_ready && !eng.slots[s].is_reproxy_url {
+        eng.slots[s].u_tx_sent = 0u64
+        return
+    }
     eng.slots[s].u_tx.clear()
+    eng.slots[s].u_tx_sent = 0u64
     if eng.slots[s].is_reproxy_url {
         eng.slots[s].u_tx.push_str("GET ")
         eng.slots[s].u_tx.push_str(eng.slots[s].reproxy_target)
@@ -1021,11 +1085,12 @@ priv fn drive_send_upstream(
     s: u64,
     now: u64,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
-    if !eng.slots[s].u_tx.is_empty() {
-        let st = flush_buf(eng.slots[s].upstream_fd, mut eng.slots[s].u_tx)
+    if eng.slots[s].u_tx_sent < eng.slots[s].u_tx.len() {
+        let st = flush_buf_from(eng.slots[s].upstream_fd, eng.slots[s].u_tx, eng.slots[s].u_tx_sent)
         match st {
-            .Moved { bytes: _ } => {
-                if !eng.slots[s].u_tx.is_empty() {
+            .Moved { bytes } => {
+                eng.slots[s].u_tx_sent = eng.slots[s].u_tx_sent + bytes
+                if eng.slots[s].u_tx_sent < eng.slots[s].u_tx.len() {
                     return
                 }
             }
@@ -1211,7 +1276,7 @@ priv fn advance_req_body(
 }
 
 /// Parses a complete HTTP/1.1 request head from `c_rx`, routes it, prepares sanitized headers,
-/// and enters `BufferReqBody` (or directly `start_upstream_attempt` for bodyless requests).
+/// and enters `BufferReqBody` (or directly `start_upstream_attempt` via zero-alloc streaming for bodyless requests).
 priv fn try_parse_request(
     mut eng: Engine,
     mut poll: std.sys.Poller,
@@ -1221,19 +1286,22 @@ priv fn try_parse_request(
     if eng.slots[s].c_rx.is_empty() {
         return
     }
-    let parsed = h1.parse_request_head(eng.slots[s].c_rx.view_of(), eng.config.limits.h1)
-    match move parsed {
+    let parsed = h1.parse_request_head_into(eng.slots[s].c_rx.view_of(), eng.config.limits.h1, mut eng.scratch_headers)
+    match parsed {
         .Incomplete => ()
         .Error { err } => {
             fail_client(mut eng, mut poll, s, err.http_status(), "bad request\n", now)
         }
-        .Complete { head } => {
-            let wire = eng.slots[s].c_rx.view_of()
+        .Complete { meta } => {
             if eng.slots[s].is_admin {
-                let target_str = std.bytes.to_str(head.target.slice(wire)) ?? "/"
+                let hdrs = move eng.scratch_headers
+                eng.scratch_headers = []
+                let wire = eng.slots[s].c_rx.view_of()
+                let target_str = std.bytes.to_str(meta.target.slice(wire)) ?? "/"
                 let is_unix_admin = eng.config.admin is .Some(.Unix { .. })
                 let reply = std.bytes.Bytes.with_capacity(512)
-                handle_admin_request(mut eng, head.method, target_str, head.headers, wire, is_unix_admin, now, mut reply)
+                handle_admin_request(mut eng, meta.method, target_str, hdrs, wire, is_unix_admin, now, mut reply)
+                eng.scratch_headers = move hdrs
                 eng.slots[s].c_tx = move reply
                 eng.slots[s].phase = .FlushAndClose
                 eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
@@ -1244,38 +1312,39 @@ priv fn try_parse_request(
                 return
             }
             // RFC 9110 §9.3.6: Reverse proxy refuses forward-proxy CONNECT tunneling.
-            if head.method == .Connect {
+            if meta.method == .Connect {
                 fail_method_not_allowed(mut eng, mut poll, s, "CONNECT method not allowed\n", now)
                 return
             }
+            let wire = eng.slots[s].c_rx.view_of()
             // RFC 9110 §7.6.3: Reject forwarding loops when our own Via pseudonym is already present.
-            if h1.has_via_pseudonym(head.headers, wire, eng.config.pseudonym) {
+            if h1.has_via_pseudonym(eng.scratch_headers, wire, eng.config.pseudonym) {
                 fail_client(mut eng, mut poll, s, 508u16, "proxy forwarding loop detected\n", now)
                 return
             }
             // RFC 9110 §7.6.2: Max-Forwards handling for OPTIONS and TRACE.
-            let next_max_forwards: Option<u64> = if head.method == .Options || head.method == .Trace {
-                match h1.find_header(head.headers, wire, "max-forwards") {
+            let next_max_forwards: Option<u64> = if meta.method == .Options || meta.method == .Trace {
+                match h1.find_header(eng.scratch_headers, wire, "max-forwards") {
                     .Some(mf_sp) => {
                         match h1.parse_u64_decimal_strict(mf_sp.slice(wire)) {
                             .Some(0u64) => {
-                                if head.method == .Trace {
+                                if meta.method == .Trace {
                                     fail_method_not_allowed(mut eng, mut poll, s, "TRACE method not allowed\n", now)
                                     return
                                 }
                                 // OPTIONS with Max-Forwards: 0 answered directly by proxy.
                                 eng.slots[s].req_method_str = "OPTIONS"
-                                eng.slots[s].req_target = std.bytes.to_str(head.target.slice(wire)) ?? "*"
+                                eng.slots[s].req_target = std.bytes.to_str(meta.target.slice(wire)) ?? "*"
                                 eng.slots[s].exchange_start_ns = eng.tick_ns
                                 eng.slots[s].resp_status = 200u16
                                 eng.slots[s].resp_bytes_sent = 0u64
                                 eng.slots[s].c_tx.clear()
-                                eng.slots[s].c_tx.push_str("HTTP/1.1 200 OK\r\nAllow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS\r\nVia: ")
-                                eng.slots[s].c_tx.push_str(h1.format_via_hop(head.version, eng.config.pseudonym))
-                                eng.slots[s].c_tx.push_str("\r\nContent-Length: 0\r\nConnection: ")
-                                eng.slots[s].c_tx.push_str(if head.keep_alive { "keep-alive\r\n\r\n" } else { "close\r\n\r\n" })
-                                eng.slots[s].req_keep_alive = head.keep_alive
-                                eng.slots[s].c_rx.consume(head.head_len)
+                                eng.slots[s].c_tx.push_str("HTTP/1.1 200 OK\r\nAllow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS\r\n")
+                                eng.slots[s].c_tx.push_str(if meta.version == .Http11 { eng.via_11_line } else { eng.via_10_line })
+                                eng.slots[s].c_tx.push_str("Content-Length: 0\r\nConnection: ")
+                                eng.slots[s].c_tx.push_str(if meta.keep_alive { "keep-alive\r\n\r\n" } else { "close\r\n\r\n" })
+                                eng.slots[s].req_keep_alive = meta.keep_alive
+                                consume_bytes(mut eng.slots[s].c_rx, meta.head_len)
                                 let _ = flush_buf(eng.slots[s].client_fd, mut eng.slots[s].c_tx)
                                 if eng.slots[s].c_tx.is_empty() {
                                     finish_exchange(mut eng, mut poll, s, false, now)
@@ -1296,14 +1365,15 @@ priv fn try_parse_request(
             } else {
                 .None
             }
-            let host_bytes = match head.host {
+            let host_bytes = match meta.host {
                 .Some(sp) => sp.slice(wire)
                 .None => wire[0..0]
             }
-            let target_bytes = head.target.slice(wire)
-            let matched = eng.router.resolve(host_bytes, target_bytes)
-            let (pool_idx, rewritten) = match move matched {
-                .Matched { route_idx: _, pool_idx, rewritten_target } => (pool_idx, move rewritten_target)
+            let target_bytes = meta.target.slice(wire)
+            let matched = eng.router.resolve_ref(host_bytes, target_bytes)
+            let (pool_idx, strip_prefix, prefix_len, pq_span, path_end, is_asterisk) = match matched {
+                .Matched { route_idx: _, pool_idx, strip_prefix, prefix_len, pq_span, path_end, is_asterisk } =>
+                    (pool_idx, strip_prefix, prefix_len, pq_span, path_end, is_asterisk)
                 .NotFound => {
                     fail_client(mut eng, mut poll, s, 404u16, "no matching route\n", now)
                     return
@@ -1315,29 +1385,97 @@ priv fn try_parse_request(
             }
 
             // Reject fixed Content-Length exceeding max_body_bytes immediately.
-            if head.framing is .ContentLength { len } {
+            if meta.framing is .ContentLength { len } {
                 if len > eng.config.limits.max_body_bytes {
                     fail_client(mut eng, mut poll, s, 413u16, "request body too large\n", now)
                     return
                 }
             }
 
-            // Capture sanitized headers to forward upstream (strips client hop-by-hop, reproxy,
-            // and untrusted Forwarded/X-Forwarded-* BEFORE adding proxy-injected headers).
             let fwd_opts = h1.ForwardOptions {
                 keep_alive: true,
-                preserve_upgrade: head.has_upgrade,
+                preserve_upgrade: meta.has_upgrade,
                 strip_reproxy: true,
                 strip_forwarded: !eng.slots[s].trusted_peer,
                 strip_content_length: true,
+                check_connection_nominated: meta.has_custom_connection,
                 emit_framing: .None,
             }
+
+            // Zero-allocation fast path: bodyless HTTP/1.1 requests with Host stream directly from c_rx -> u_tx!
+            if meta.framing == .None && meta.host is .Some(_) && !meta.has_upgrade && next_max_forwards is .None {
+                let want_log = eng.config.access_log != .None
+                let want_range = pool_idx.to_u64() < eng.pools.len() && eng.pools[pool_idx.to_u64()].allow_reproxy
+                let range_str = if want_range {
+                    match h1.find_header(eng.scratch_headers, wire, "range") {
+                        .Some(sp) => std.bytes.to_str(sp.slice(wire)) ?? ""
+                        .None => ""
+                    }
+                } else {
+                    ""
+                }
+                if want_log {
+                    eng.slots[s].req_method_str = std.bytes.to_str(meta.method_span.slice(wire)) ?? "GET"
+                    let tbuf = std.bytes.Bytes.with_capacity(pq_span.len() + 1u64)
+                    proxy.write_rewritten_target(mut tbuf, target_bytes, pq_span, path_end, strip_prefix, prefix_len, is_asterisk)
+                    eng.slots[s].req_target = tbuf.to_str() ?? "/"
+                    eng.slots[s].req_host = std.bytes.to_str(host_bytes) ?? ""
+                }
+
+                let utx = std.mem.replace(mut eng.slots[s].u_tx, std.bytes.Bytes.new())
+                utx.clear()
+                utx.push_bytes(meta.method_span.slice(wire))
+                utx.push_byte(' ')
+                proxy.write_rewritten_target(mut utx, target_bytes, pq_span, path_end, strip_prefix, prefix_len, is_asterisk)
+                utx.push_str(" HTTP/1.1\r\n")
+
+                for i in 0u64..eng.scratch_headers.len() {
+                    let h = eng.scratch_headers[i]
+                    let n_b = h.name.slice(wire)
+                    if !h1.should_strip_header(eng.scratch_headers, wire, n_b, fwd_opts) {
+                        utx.push_bytes(n_b)
+                        utx.push_str(": ")
+                        utx.push_bytes(h.value.slice(wire))
+                        utx.push_str("\r\n")
+                    }
+                }
+                if !eng.slots[s].peer_ip_str.is_empty() {
+                    utx.push_str("X-Forwarded-For: ")
+                    utx.push_str(eng.slots[s].peer_ip_str)
+                    utx.push_str("\r\nX-Forwarded-Proto: http\r\n")
+                    h1.push_forwarded_header_line(mut utx, eng.slots[s].peer_ip_str, "http", host_bytes)
+                }
+                utx.push_str(if meta.version == .Http11 { eng.via_11_line } else { eng.via_10_line })
+                utx.push_str("Connection: keep-alive\r\n\r\n")
+                eng.slots[s].u_tx = move utx
+
+                eng.slots[s].req_method = meta.method
+                eng.slots[s].exchange_start_ns = eng.tick_ns
+                eng.slots[s].resp_status = 0u16
+                eng.slots[s].resp_bytes_sent = 0u64
+                eng.slots[s].reproxy_kind = ""
+                eng.slots[s].req_version = meta.version
+                eng.slots[s].req_framing = .None
+                eng.slots[s].req_keep_alive = meta.keep_alive
+                eng.slots[s].req_has_upgrade = false
+                eng.slots[s].req_range_hdr = move range_str
+                eng.slots[s].pool_idx = pool_idx
+                eng.slots[s].upstream_gen = eng.config_gen
+                eng.slots[s].u_tx_ready = true
+                eng.slots[s].u_tx_sent = 0u64
+
+                consume_bytes(mut eng.slots[s].c_rx, meta.head_len)
+                start_upstream_attempt(mut eng, mut poll, s, .None, now)
+                return
+            }
+
+            // General path: requests with bodies, Upgrade, HTTP/1.0 without Host, or Max-Forwards.
             let fwd: Vec<h1.OwnedHeader> = []
-            for i in 0u64..head.headers.len() {
-                let h = head.headers[i]
+            for i in 0u64..eng.scratch_headers.len() {
+                let h = eng.scratch_headers[i]
                 let n_b = h.name.slice(wire)
                 let skip_mf = next_max_forwards is .Some(_) && h1.eq_ignore_ascii_case_str(n_b, "max-forwards")
-                if !skip_mf && !h1.should_strip_header(head.headers, wire, n_b, fwd_opts) {
+                if !skip_mf && !h1.should_strip_header(eng.scratch_headers, wire, n_b, fwd_opts) {
                     let ns = std.bytes.to_str(n_b) ?? ""
                     let vs = std.bytes.to_str(h.value.slice(wire)) ?? ""
                     fwd.push(h1.OwnedHeader.new(move ns, move vs))
@@ -1349,21 +1487,23 @@ priv fn try_parse_request(
 
             // Inject proxy headers AFTER stripping client headers (anti-Connection-stripping defense).
             let host_str = std.bytes.to_str(host_bytes) ?? ""
-            let peer_ip = eng.slots[s].peer.ip_text()
-            if !peer_ip.is_empty() {
-                fwd.push(h1.OwnedHeader.new("X-Forwarded-For", peer_ip.clone()))
+            if !eng.slots[s].peer_ip_str.is_empty() {
+                fwd.push(h1.OwnedHeader.new("X-Forwarded-For", eng.slots[s].peer_ip_str.clone()))
                 fwd.push(h1.OwnedHeader.new("X-Forwarded-Proto", "http"))
-                fwd.push(h1.OwnedHeader.new("Forwarded", h1.format_forwarded_element(peer_ip, "http", host_str)))
+                fwd.push(h1.OwnedHeader.new("Forwarded", h1.format_forwarded_element(eng.slots[s].peer_ip_str, "http", host_str)))
             }
-            fwd.push(h1.OwnedHeader.new("Via", h1.format_via_hop(head.version, eng.config.pseudonym)))
+            fwd.push(h1.OwnedHeader.new("Via", h1.format_via_hop(meta.version, eng.config.pseudonym)))
 
-            let range_str = match h1.find_header(head.headers, wire, "range") {
+            let range_str = match h1.find_header(eng.scratch_headers, wire, "range") {
                 .Some(sp) => std.bytes.to_str(sp.slice(wire)) ?? ""
                 .None => ""
             }
-            let method_str = std.bytes.to_str(head.method_span.slice(wire)) ?? "GET"
+            let method_str = std.bytes.to_str(meta.method_span.slice(wire)) ?? "GET"
+            let tbuf = std.bytes.Bytes.with_capacity(pq_span.len() + 1u64)
+            proxy.write_rewritten_target(mut tbuf, target_bytes, pq_span, path_end, strip_prefix, prefix_len, is_asterisk)
+            let rewritten = tbuf.to_str() ?? "/"
 
-            eng.slots[s].req_method = head.method
+            eng.slots[s].req_method = meta.method
             eng.slots[s].req_method_str = move method_str
             eng.slots[s].req_target = move rewritten
             eng.slots[s].req_host = move host_str
@@ -1371,24 +1511,26 @@ priv fn try_parse_request(
             eng.slots[s].resp_status = 0u16
             eng.slots[s].resp_bytes_sent = 0u64
             eng.slots[s].reproxy_kind = ""
-            eng.slots[s].req_version = head.version
-            eng.slots[s].req_framing = head.framing
-            eng.slots[s].req_keep_alive = head.keep_alive
-            eng.slots[s].req_has_upgrade = head.has_upgrade
+            eng.slots[s].req_version = meta.version
+            eng.slots[s].req_framing = meta.framing
+            eng.slots[s].req_keep_alive = meta.keep_alive
+            eng.slots[s].req_has_upgrade = meta.has_upgrade
             eng.slots[s].req_range_hdr = move range_str
             eng.slots[s].req_fwd_headers = move fwd
             eng.slots[s].pool_idx = pool_idx
             eng.slots[s].upstream_gen = eng.config_gen
+            eng.slots[s].u_tx_ready = false
+            eng.slots[s].u_tx_sent = 0u64
             eng.slots[s].req_body.clear()
             eng.slots[s].req_chunk_dec = h1.ChunkDecoder.new(eng.config.limits.h1)
-            eng.slots[s].req_body_remaining = match head.framing {
+            eng.slots[s].req_body_remaining = match meta.framing {
                 .ContentLength { len } => len
                 _ => 0u64
             }
 
-            let consumed = head.head_len
-            let expects_100 = head.expects_continue
-            eng.slots[s].c_rx.consume(consumed)
+            let consumed = meta.head_len
+            let expects_100 = meta.expects_continue
+            consume_bytes(mut eng.slots[s].c_rx, consumed)
 
             // RFC 9110 §10.1.1: Send `100 Continue` immediately after head & size checks pass.
             if expects_100 && eng.slots[s].req_framing != .None {
@@ -1453,7 +1595,7 @@ priv fn advance_resp_body(
             if take > 0u64 {
                 eng.slots[s].c_tx.push_bytes(eng.slots[s].u_rx.view_of()[0..take])
                 eng.slots[s].resp_bytes_sent = eng.slots[s].resp_bytes_sent + take
-                eng.slots[s].u_rx.consume(take)
+                consume_bytes(mut eng.slots[s].u_rx, take)
                 let left = remaining - take
                 eng.slots[s].resp_relay = .Fixed { remaining: left }
                 left == 0u64
@@ -1552,18 +1694,18 @@ priv fn try_parse_response(
             return
         }
         let req_m = if eng.slots[s].is_reproxy_url { h1.Method.Get } else { eng.slots[s].req_method }
-        let parsed = h1.parse_response_head(eng.slots[s].u_rx.view_of(), req_m, eng.config.limits.h1)
-        match move parsed {
+        let parsed = h1.parse_response_head_into(eng.slots[s].u_rx.view_of(), req_m, eng.config.limits.h1, mut eng.scratch_headers)
+        match parsed {
             .Incomplete => return
             .Error { err: _ } => {
                 handle_upstream_failure(mut eng, mut poll, s, .BadResponse, now)
                 return
             }
-            .Complete { head } => {
+            .Complete { meta } => {
                 let wire = eng.slots[s].u_rx.view_of()
 
                 // 0. RFC 9110 §15.2: Interim 1xx informational responses (e.g. 103 Early Hints, 100 Continue).
-                if head.status >= 100u16 && head.status <= 199u16 && head.status != 101u16 {
+                if meta.status >= 100u16 && meta.status <= 199u16 && meta.status != 101u16 {
                     if eng.slots[s].resp_interim_count >= MAX_INTERIM_RESPONSES {
                         handle_upstream_failure(mut eng, mut poll, s, .BadResponse, now)
                         return
@@ -1571,11 +1713,11 @@ priv fn try_parse_response(
                     eng.slots[s].resp_interim_count = eng.slots[s].resp_interim_count + 1u32
                     if eng.slots[s].req_version == .Http11 {
                         eng.slots[s].c_tx.push_str("HTTP/1.1 ")
-                        eng.slots[s].c_tx.push_u64(head.status.to_u64())
+                        eng.slots[s].c_tx.push_u64(meta.status.to_u64())
                         eng.slots[s].c_tx.push_byte(' ')
-                        let reason_b = head.reason.slice(wire)
+                        let reason_b = meta.reason.slice(wire)
                         if reason_b.is_empty() {
-                            eng.slots[s].c_tx.push_str(h1.reason_phrase(head.status))
+                            eng.slots[s].c_tx.push_str(h1.reason_phrase(meta.status))
                         } else {
                             eng.slots[s].c_tx.push_bytes(reason_b)
                         }
@@ -1586,12 +1728,13 @@ priv fn try_parse_response(
                             strip_reproxy: true,
                             strip_forwarded: false,
                             strip_content_length: true,
+                            check_connection_nominated: meta.has_custom_connection,
                             emit_framing: .None,
                         }
-                        for hi in 0u64..head.headers.len() {
-                            let h = head.headers[hi]
+                        for hi in 0u64..eng.scratch_headers.len() {
+                            let h = eng.scratch_headers[hi]
                             let n_b = h.name.slice(wire)
-                            if !h1.should_strip_header(head.headers, wire, n_b, interim_opts) {
+                            if !h1.should_strip_header(eng.scratch_headers, wire, n_b, interim_opts) {
                                 eng.slots[s].c_tx.push_bytes(n_b)
                                 eng.slots[s].c_tx.push_str(": ")
                                 eng.slots[s].c_tx.push_bytes(h.value.slice(wire))
@@ -1600,7 +1743,7 @@ priv fn try_parse_response(
                         }
                         eng.slots[s].c_tx.push_str("\r\n")
                     }
-                    eng.slots[s].u_rx.consume(head.head_len)
+                    consume_bytes(mut eng.slots[s].u_rx, meta.head_len)
                     if !eng.slots[s].c_tx.is_empty() {
                         if flush_buf(eng.slots[s].client_fd, mut eng.slots[s].c_tx) == .Failed {
                             close_slot(mut eng, mut poll, s, now)
@@ -1617,7 +1760,7 @@ priv fn try_parse_response(
             // 1. Evaluate Perlbal internal reproxy (`X-Reproxy-File` / `X-Accel-Redirect` / `X-Reproxy-URL`).
             let decision = proxy.evaluate_reproxy(
                 eng.reproxy,
-                head.headers,
+                eng.scratch_headers,
                 wire,
                 upstream_allow_reproxy,
                 eng.slots[s].reproxy_hops,
@@ -1634,8 +1777,8 @@ priv fn try_parse_response(
                 }
                 .File { mount_root, relative_path: _, full_path } => {
                     // Release/pool the app worker socket immediately — Perlbal's flagship win!
-                    let no_extra = eng.slots[s].u_rx.len() == head.head_len
-                    let can_pool = head.keep_alive && no_extra && (head.framing == .None || head.framing == .ContentLength { len: 0u64 })
+                    let no_extra = eng.slots[s].u_rx.len() == meta.head_len
+                    let can_pool = meta.keep_alive && no_extra && (meta.framing == .None || meta.framing == .ContentLength { len: 0u64 })
                     if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
                         let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
                         eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
@@ -1683,8 +1826,8 @@ priv fn try_parse_response(
                     return
                 }
                 .Url { host, port, path_and_query } => {
-                    let no_extra = eng.slots[s].u_rx.len() == head.head_len
-                    let can_pool = head.keep_alive && no_extra && (head.framing == .None || head.framing == .ContentLength { len: 0u64 })
+                    let no_extra = eng.slots[s].u_rx.len() == meta.head_len
+                    let can_pool = meta.keep_alive && no_extra && (meta.framing == .None || meta.framing == .ContentLength { len: 0u64 })
                     if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
                         let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
                         eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
@@ -1704,35 +1847,37 @@ priv fn try_parse_response(
             }
 
             // 2. Blind `101 Switching Protocols` Upgrade splice (zero crypto!).
-            if head.is_upgrade {
+            if meta.is_upgrade {
                 if !eng.slots[s].req_has_upgrade {
                     // Reject unsolicited upstream 101 Switching Protocols instead of forwarding it as keep-alive.
                     handle_upstream_failure(mut eng, mut poll, s, .BadResponse, now)
                     return
                 }
-                let extra: Vec<h1.OwnedHeader> = [
-                    h1.OwnedHeader.new("Via", h1.format_via_hop(head.version, eng.config.pseudonym))
-                ]
+                let via_line = if meta.version == .Http11 { eng.via_11_line } else { eng.via_10_line }
                 let opts = h1.ForwardOptions {
                     keep_alive: false,
                     preserve_upgrade: true,
                     strip_reproxy: true,
                     strip_forwarded: false,
                     strip_content_length: false,
+                    check_connection_nominated: meta.has_custom_connection,
                     emit_framing: .None,
                 }
-                h1.write_response_head(
+                h1.write_response_head_with_via(
                     mut eng.slots[s].c_tx,
-                    head.version,
-                    head.status,
-                    head.reason.slice(wire),
-                    head.headers,
+                    meta.version,
+                    meta.status,
+                    meta.reason.slice(wire),
+                    eng.scratch_headers,
                     wire,
-                    extra,
+                    via_line,
                     opts,
                 )
-                eng.slots[s].u_rx.consume(head.head_len)
+                consume_bytes(mut eng.slots[s].u_rx, meta.head_len)
                 // Forward any post-101 bytes already read from either side into tunnel buffers.
+                eng.slots[s].u_tx.clear()
+                eng.slots[s].u_tx_ready = false
+                eng.slots[s].u_tx_sent = 0u64
                 if !eng.slots[s].u_rx.is_empty() {
                     eng.slots[s].c_tx.push_bytes(eng.slots[s].u_rx.view_of())
                     eng.slots[s].u_rx.clear()
@@ -1753,47 +1898,48 @@ priv fn try_parse_response(
                 return
             }
 
-            // 3. Normal HTTP/1.1 response forwarding (always strip reproxy & hop-by-hop headers).
-            eng.slots[s].resp_status = head.status
-            let client_keep_alive = eng.slots[s].req_keep_alive && !(head.framing == .UntilEof)
+            // 3. Normal HTTP/1.1 response forwarding (always strip reproxy & hop-by-hop headers, zero allocs!).
+            eng.slots[s].resp_status = meta.status
+            let client_keep_alive = eng.slots[s].req_keep_alive && !(meta.framing == .UntilEof)
             eng.slots[s].req_keep_alive = client_keep_alive
-            eng.slots[s].resp_keep_alive = head.keep_alive
+            eng.slots[s].resp_keep_alive = meta.keep_alive
 
-            let emit_framing: h1.BodyFraming = match head.framing {
+            let emit_framing: h1.BodyFraming = match meta.framing {
                 .Chunked => .Chunked
                 .ContentLength { len } => .ContentLength { len }
                 .None | .UntilEof => .None
             }
-            let extra: Vec<h1.OwnedHeader> = [
-                h1.OwnedHeader.new("Via", h1.format_via_hop(head.version, eng.config.pseudonym))
-            ]
+            let via_line = if meta.version == .Http11 { eng.via_11_line } else { eng.via_10_line }
             let opts = h1.ForwardOptions {
                 keep_alive: client_keep_alive,
                 preserve_upgrade: false,
                 strip_reproxy: true,
                 strip_forwarded: false,
                 strip_content_length: true,
+                check_connection_nominated: meta.has_custom_connection,
                 emit_framing,
             }
-            h1.write_response_head(
+            h1.write_response_head_with_via(
                 mut eng.slots[s].c_tx,
                 .Http11,
-                head.status,
-                head.reason.slice(wire),
-                head.headers,
+                meta.status,
+                meta.reason.slice(wire),
+                eng.scratch_headers,
                 wire,
-                extra,
+                via_line,
                 opts,
             )
 
-            eng.slots[s].resp_relay = match head.framing {
+            eng.slots[s].resp_relay = match meta.framing {
                 .None => .None
                 .ContentLength { len } => .Fixed { remaining: len }
                 .Chunked => .Chunked
                 .UntilEof => .UntilEof
             }
-            eng.slots[s].resp_chunk_dec = h1.ChunkDecoder.new(eng.config.limits.h1)
-            eng.slots[s].u_rx.consume(head.head_len)
+            if meta.framing == .Chunked {
+                eng.slots[s].resp_chunk_dec = h1.ChunkDecoder.new(eng.config.limits.h1)
+            }
+            consume_bytes(mut eng.slots[s].u_rx, meta.head_len)
             eng.slots[s].phase = .RelayRespBody
             eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
             advance_resp_body(mut eng, mut poll, s, false, now)
@@ -2044,6 +2190,7 @@ priv fn on_slot_event(
                                         return
                                     }
                                     eng.slots[s].peer = .Tcp { addr: src_addr }
+                                    eng.slots[s].peer_ip_str = src_addr.ip().text()
                                 } else {
                                     // PROXY UNKNOWN / v2 LOCAL / AF_UNSPEC carries no real client IP:
                                     // fail closed when CIDR ACLs are configured, otherwise clear peer/trust.
@@ -2053,6 +2200,7 @@ priv fn on_slot_event(
                                         return
                                     }
                                     eng.slots[s].peer = .Unknown
+                                    eng.slots[s].peer_ip_str = ""
                                     eng.slots[s].trusted_peer = false
                                 }
                                 eng.slots[s].c_rx.consume(header.consumed)
@@ -2224,11 +2372,14 @@ priv fn accept_all(
         eng.slots[s].u_interest = INTEREST_NONE
         eng.slots[s].has_file = false
         eng.slots[s].peer = peer
+        eng.slots[s].peer_ip_str = peer.ip_text()
         eng.slots[s].trusted_peer = trusted
         eng.slots[s].c_rx.clear()
         eng.slots[s].c_tx.clear()
         eng.slots[s].u_rx.clear()
         eng.slots[s].u_tx.clear()
+        eng.slots[s].u_tx_ready = false
+        eng.slots[s].u_tx_sent = 0u64
         eng.slots[s].req_body.clear()
         eng.slots[s].reproxy_hops = 0u32
         eng.slots[s].is_reproxy_url = false

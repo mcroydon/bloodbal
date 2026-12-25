@@ -99,6 +99,8 @@ pub struct ForwardOptions {
     pub strip_forwarded: bool = false
     /// Strip `Content-Length` from raw headers (serializer writes canonical framing if specified).
     pub strip_content_length: bool = false
+    /// Scan `Connection:` headers for custom connection-nominated hop-by-hop tokens (set false when parser proved none exist).
+    pub check_connection_nominated: bool = true
     /// Explicit framing header to emit (`.None` omits `Content-Length` and `Transfer-Encoding`).
     pub emit_framing: BodyFraming = .None
 }
@@ -126,7 +128,7 @@ pub fn should_strip_header(headers: Vec<Header>, wire: [u8], name: [u8], options
     if options.strip_content_length && eq_ignore_ascii_case_str(name, "content-length") {
         return true
     }
-    is_nominated_by_connection(headers, wire, name)
+    options.check_connection_nominated && is_nominated_by_connection(headers, wire, name)
 }
 
 /// Validates that `name` is a legal RFC 9110 `field-name` (`1*tchar`).
@@ -269,6 +271,48 @@ pub fn format_forwarded_element(peer_ip: str, proto: str, host: str) -> str {
         out.push("host=\"$safe_host\"")
     }
     out
+}
+
+/// Writes an RFC 7239 `Forwarded: ...` header line directly into `out` with zero heap allocations.
+pub fn push_forwarded_header_line(mut out: std.bytes.Bytes, peer_ip: str, proto: str, host: [u8]) {
+    if peer_ip.is_empty() && proto.is_empty() && host.is_empty() {
+        return
+    }
+    out.push_str("Forwarded: ")
+    let need_semi = false
+    if !peer_ip.is_empty() {
+        let is_v6 = peer_ip.contains(":")
+        if is_v6 {
+            out.push_str("for=\"[")
+            out.push_str(peer_ip)
+            out.push_str("]\"")
+        } else {
+            out.push_str("for=")
+            out.push_str(peer_ip)
+        }
+        need_semi = true
+    }
+    if !proto.is_empty() {
+        if need_semi { out.push_byte(';') }
+        out.push_str("proto=")
+        out.push_str(proto)
+        need_semi = true
+    }
+    if !host.is_empty() {
+        if need_semi { out.push_byte(';') }
+        out.push_str("host=\"")
+        for i in 0u64..host.len() {
+            let c = host[i]
+            if c == '"' || c == '\\' {
+                out.push_byte('\\')
+                out.push_byte(c)
+            } else if c >= 0x20u8 && c <= 0x7Eu8 {
+                out.push_byte(c)
+            }
+        }
+        out.push_byte('"')
+    }
+    out.push_str("\r\n")
 }
 
 /// Finds the first header value matching `name` (ASCII case-insensitive), borrowing from `wire`.

@@ -151,6 +151,59 @@ pub fn write_response_head(
     write_forwarded_headers(mut out, raw_headers, wire, extra_headers, options)
 }
 
+/// Zero-allocation response head serializer writing a precomputed `via_line` (e.g. `"Via: 1.1 bloodbal\r\n"`).
+pub fn write_response_head_with_via(
+    mut out: std.bytes.Bytes,
+    version: Version,
+    status: u16,
+    reason: [u8],
+    raw_headers: Vec<Header>,
+    wire: [u8],
+    via_line: str,
+    options: ForwardOptions,
+) {
+    out.push_str(version.as_str())
+    out.push_byte(' ')
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    if reason.is_empty() {
+        out.push_str(reason_phrase(status))
+    } else {
+        out.push_bytes(reason)
+    }
+    out.push_str("\r\n")
+    for i in 0u64..raw_headers.len() {
+        let h = raw_headers[i]
+        let name = h.name.slice(wire)
+        if !should_strip_header(raw_headers, wire, name, options) {
+            out.push_bytes(name)
+            out.push_str(": ")
+            out.push_bytes(h.value.slice(wire))
+            out.push_str("\r\n")
+        }
+    }
+    if !via_line.is_empty() {
+        out.push_str(via_line)
+    }
+    match options.emit_framing {
+        .Chunked => out.push_str("Transfer-Encoding: chunked\r\n")
+        .ContentLength { len } => {
+            out.push_str("Content-Length: ")
+            out.push_u64(len)
+            out.push_str("\r\n")
+        }
+        .None | .UntilEof => ()
+    }
+    if options.preserve_upgrade {
+        out.push_str("Connection: upgrade\r\n")
+    } else if options.keep_alive {
+        out.push_str("Connection: keep-alive\r\n")
+    } else {
+        out.push_str("Connection: close\r\n")
+    }
+    out.push_str("\r\n")
+}
+
 /// Serializes a minimal, self-contained plain-text HTTP/1.1 error response (e.g. 400/502/503/504).
 pub fn write_error_response(mut out: std.bytes.Bytes, status: u16, body: str, close: bool) {
     let phrase = reason_phrase(status)

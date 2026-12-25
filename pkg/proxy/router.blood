@@ -102,9 +102,26 @@ pub enum RouteMatch {
     BadTarget
 }
 
+/// Zero-allocation route match carrying slice coordinates for direct target serialization.
+@derive(Eq, Show, Copy)
+pub enum RouteRefMatch {
+    Matched {
+        route_idx: u32
+        pool_idx: u32
+        strip_prefix: bool
+        prefix_len: u64
+        pq_span: h1.Span
+        path_end: u64
+        is_asterisk: bool
+    }
+    NotFound
+    BadTarget
+}
+
 /// Compiled Host + Path Prefix router backed by `trie.RadixMap`.
 pub struct Router {
     priv exact_hosts: trie.RadixMap<u32>
+    priv has_host_rules: bool
     priv wildcards: Vec<WildcardHost>
     priv default_table: Option<u32>
     priv path_tables: Vec<trie.RadixMap<u32>>
@@ -262,6 +279,7 @@ priv fn extract_path_and_query(raw_target: [u8]) -> Option<h1.Span> {
 /// Compiles a `Router` from a validated `Config`.
 pub fn Router.from_config(config: Config) -> Router fails { ConfigError } {
     let exact_hosts: trie.RadixMap<u32> = trie.RadixMap.new()
+    let has_exact_hosts = false
     let wildcards: Vec<WildcardHost> = []
     let default_table: Option<u32> = .None
     let path_tables: Vec<trie.RadixMap<u32>> = []
@@ -330,6 +348,7 @@ pub fn Router.from_config(config: Config) -> Router fails { ConfigError } {
                     let id = path_tables.len().to_u32()
                     path_tables.push(trie.RadixMap.new<u32>())
                     exact_hosts.insert_str(host_norm, id)
+                    has_exact_hosts = true
                     id
                 }
             }
@@ -349,6 +368,7 @@ pub fn Router.from_config(config: Config) -> Router fails { ConfigError } {
 
     Router {
         exact_hosts: move exact_hosts,
+        has_host_rules: has_exact_hosts || !wildcards.is_empty(),
         wildcards: move wildcards,
         default_table,
         path_tables: move path_tables,
@@ -443,49 +463,113 @@ priv fn rewrite_target(path: [u8], query: [u8], cr: CompiledRoute) -> str {
     out.to_str() ?? "/"
 }
 
-/// Resolves `(host, raw_target)` against `r`, rejecting path traversal attempts cleanly.
-pub fn Router.resolve(r: Router, host: [u8], raw_target: [u8]) -> RouteMatch {
+/// Writes rewritten target (`path` + optional `query`) straight into `out` with zero heap allocations.
+pub fn write_rewritten_target(
+    mut out: std.bytes.Bytes,
+    raw_target: [u8],
+    pq_span: h1.Span,
+    path_end: u64,
+    strip_prefix: bool,
+    prefix_len: u64,
+    is_asterisk: bool,
+) {
+    if is_asterisk {
+        out.push_byte('*')
+        return
+    }
+    let pq = pq_span.slice(raw_target)
+    let path = pq[0..path_end]
+    let query = pq[path_end..pq.len()]
+    if strip_prefix && prefix_len > 1 && prefix_len <= path.len() {
+        let rest = path[prefix_len..path.len()]
+        let trim_start = loop (k: u64 = 0u64) {
+            if k >= rest.len() || rest[k] != '/' { break k }
+            continue(k + 1u64)
+        }
+        out.push_byte('/')
+        if trim_start < rest.len() {
+            out.push_bytes(rest[trim_start..rest.len()])
+        }
+    } else if path.is_empty() {
+        out.push_byte('/')
+    } else {
+        out.push_bytes(path)
+    }
+    if !query.is_empty() {
+        out.push_bytes(query)
+    }
+}
+
+/// Zero-allocation route lookup returning slice coordinates for direct upstream serialization.
+pub fn Router.resolve_ref(r: Router, host: [u8], raw_target: [u8]) -> RouteRefMatch {
     let pq_span = match extract_path_and_query(raw_target) {
         .Some(sp) => sp
         .None => return .BadTarget
     }
     let pq = pq_span.slice(raw_target)
-    // Split path and `?query`.
     let qpos = loop (i: u64 = 0) {
         if i >= pq.len() || pq[i] == '?' { break i }
         continue(i + 1)
     }
     let path = pq[0..qpos]
-    let query = pq[qpos..pq.len()]
-
     let is_asterisk = path.len() == 1 && path[0] == '*'
     if !path.is_empty() && !is_asterisk {
         if has_path_traversal(path) {
             return .BadTarget
         }
     }
-
-    let match_path = if path.is_empty() || is_asterisk {
-        std.bytes.of_str("/")
+    let root_arr: [u8; 1] = ['/']
+    let hit: Option<u32> = if r.has_host_rules {
+        let host_norm = normalize_host_bytes(host)
+        if path.is_empty() || is_asterisk {
+            find_route(r, host_norm, root_arr[0..1])
+        } else {
+            find_route(r, host_norm, path)
+        }
     } else {
-        std.bytes.of_str(std.bytes.to_str(path) ?? "/")
+        match r.default_table {
+            .Some(tbl_idx) => {
+                if path.is_empty() || is_asterisk {
+                    match_path_in_table(r.path_tables[tbl_idx.to_u64()], r.routes, root_arr[0..1])
+                } else {
+                    match_path_in_table(r.path_tables[tbl_idx.to_u64()], r.routes, path)
+                }
+            }
+            .None => .None
+        }
     }
-    let host_norm = normalize_host_bytes(host)
-    let hit = find_route(r, host_norm, match_path)
     match hit {
         .None => .NotFound
         .Some(c_idx) => {
             let cr_opt = r.routes.get_view(c_idx.to_u64())
             match cr_opt {
-                .Some(cr) => {
-                    let rewritten = if is_asterisk { "*" } else { rewrite_target(path, query, cr) }
-                    .Matched {
-                        route_idx: cr.route_idx,
-                        pool_idx: cr.pool_idx,
-                        rewritten_target: move rewritten,
-                    }
+                .Some(cr) => .Matched {
+                    route_idx: cr.route_idx,
+                    pool_idx: cr.pool_idx,
+                    strip_prefix: cr.strip_prefix,
+                    prefix_len: cr.prefix_len,
+                    pq_span,
+                    path_end: qpos,
+                    is_asterisk,
                 }
                 .None => .NotFound
+            }
+        }
+    }
+}
+
+/// Resolves `(host, raw_target)` against `r`, rejecting path traversal attempts cleanly.
+pub fn Router.resolve(r: Router, host: [u8], raw_target: [u8]) -> RouteMatch {
+    match r.resolve_ref(host, raw_target) {
+        .BadTarget => .BadTarget
+        .NotFound => .NotFound
+        .Matched { route_idx, pool_idx, strip_prefix, prefix_len, pq_span, path_end, is_asterisk } => {
+            let out = std.bytes.Bytes.with_capacity(pq_span.len() + 1u64)
+            write_rewritten_target(mut out, raw_target, pq_span, path_end, strip_prefix, prefix_len, is_asterisk)
+            .Matched {
+                route_idx,
+                pool_idx,
+                rewritten_target: out.to_str() ?? "/",
             }
         }
     }
