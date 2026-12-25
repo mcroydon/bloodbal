@@ -1798,6 +1798,16 @@ priv fn on_slot_event(
                                         return
                                     }
                                     eng.slots[s].peer = .Tcp { addr: src_addr }
+                                } else {
+                                    // PROXY UNKNOWN / v2 LOCAL / AF_UNSPEC carries no real client IP:
+                                    // fail closed when CIDR ACLs are configured, otherwise clear peer/trust.
+                                    if eng.peer_policy.has_acl_rules() {
+                                        eng.stats.connections_denied = eng.stats.connections_denied + 1u64
+                                        close_slot(mut eng, mut poll, s, now)
+                                        return
+                                    }
+                                    eng.slots[s].peer = .Unknown
+                                    eng.slots[s].trusted_peer = false
                                 }
                                 eng.slots[s].c_rx.consume(header.consumed)
                                 eng.slots[s].phase = .ReadReqHead
@@ -1934,7 +1944,7 @@ priv fn accept_all(
             proxy.PeerInfo.peer_identity(raw_fd)
         }
 
-        // Enforce CIDR allow/deny ACLs on TCP peer IP.
+        // Enforce CIDR allow/deny ACLs on TCP peer IP (Unix peers only trusted on explicit opt-in).
         let trusted = match peer.ip() {
             .Some(ip) => {
                 if !eng.peer_policy.is_allowed(ip) {
@@ -1944,7 +1954,7 @@ priv fn accept_all(
                 }
                 eng.peer_policy.is_trusted_proxy(ip)
             }
-            .None => is_unix
+            .None => is_unix && eng.config.trust_unix_peers
         }
 
         let s = alloc_slot(mut eng)

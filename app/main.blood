@@ -63,10 +63,21 @@ pub fn format_summary(config: proxy.Config) -> str {
     "bloodbal ${proxy.VERSION} (engine ${engine.VERSION}): listen=$bind pools=${config.pools.len()} routes=${config.routes.len()}"
 }
 
-/// Default `PeerInfo` layer for TCP listeners until `std.sys.Net.peer_addr` lands upstream (ADR-0006).
-priv layer LoopbackPeer: proxy.PeerInfo {
-    fn peer_identity(_fd: i32) -> proxy.PeerIdentity {
-        .Tcp { addr: std.sys.SocketAddr.localhost(0u16) }
+/// Selects the fallback TCP `PeerIdentity` until upstream `std.sys.Net.peer_addr` lands (ADR-0006).
+///
+/// Loopback TCP listeners (`127.0.0.0/8`, `::1`) can only receive loopback connections, so reporting
+/// the listener's loopback IP is safe. Non-loopback TCP listeners report `.Unknown` so remote clients
+/// never masquerade as `127.0.0.1` or inherit `trusted_proxies = ["127.0.0.1/32"]`.
+pub fn default_tcp_peer(listen: proxy.ListenAddr) -> proxy.PeerIdentity {
+    match listen {
+        .Tcp { addr } => {
+            if proxy.is_loopback_ip(addr.ip()) {
+                .Tcp { addr: std.sys.SocketAddr.from_ip(addr.ip(), 0u16) }
+            } else {
+                .Unknown
+            }
+        }
+        .Unix { path: _, mode: _ } => .Unknown
     }
 }
 
@@ -107,7 +118,8 @@ priv fn run_worker(
         _ => ?
     }
     let seen_gen = reload_gen.load(.Acquire)
-    provide { LoopbackPeer } {
+    let default_peer = default_tcp_peer(eng.config.listen)
+    provide { proxy.PeerInfo.Fixed(default_peer) } {
         eng.serve_controlled_with_log(drain_ms, true, { =>
             if stop_flag.load(.Acquire) {
                 return engine.LoopAction.DrainAndStop
@@ -259,7 +271,8 @@ pub fn main() -> u8 needs {
         std.sys.Stdio.eprintln("$summary")
         let admin_reload = std.sync.Atomic.new(0u64)
         let seen_admin_reload = 0u64
-        let stats = provide { LoopbackPeer } {
+        let default_peer = default_tcp_peer(eng.config.listen)
+        let stats = provide { proxy.PeerInfo.Fixed(default_peer) } {
             eng.serve_controlled_with_log(parsed.drain_ms, false, { =>
                 let sig_ev = std.sys.Signals.try_recv(signals) ?? .None
                 let cur_admin_reload = admin_reload.load(.Acquire)
@@ -366,5 +379,13 @@ test "cli validates zero-config and TOML file under MemFs" {
         let b = cli.parse<Args>(["-c", "proxy.toml", "--check-config"])?
         let cfg2 = load_config(b)?
         assert format_summary(cfg2).contains("listen=127.0.0.1:9090")
+
+        // Non-loopback TCP listeners must report Unknown so remote clients never match loopback trusted_proxies.
+        let non_lo = proxy.parse_listen_addr("0.0.0.0:8080")?
+        assert default_tcp_peer(non_lo) == .Unknown
+        let lo_v4 = proxy.parse_listen_addr("127.0.0.1:8080")?
+        assert default_tcp_peer(lo_v4).ip_text() == "127.0.0.1"
+        let lo_v6 = proxy.parse_listen_addr("[::1]:8080")?
+        assert default_tcp_peer(lo_v6).ip_text() == "::1"
     }
 }

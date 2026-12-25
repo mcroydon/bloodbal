@@ -10,6 +10,7 @@ pub struct PeerPolicy {
     priv allow: trie.IpTable<bool>
     priv has_allow: bool
     priv deny: trie.IpTable<bool>
+    priv has_deny: bool
 }
 
 /// Builds a compiled `PeerPolicy` from validated CIDR strings in `config`.
@@ -52,7 +53,13 @@ pub fn PeerPolicy.from_config(config: Config) -> PeerPolicy fails { ConfigError 
         allow: move allow,
         has_allow: !config.allow_cidrs.is_empty(),
         deny: move deny,
+        has_deny: !config.deny_cidrs.is_empty(),
     }
+}
+
+/// True if either `allow_cidrs` or `deny_cidrs` is configured on this policy.
+pub fn PeerPolicy.has_acl_rules(p: PeerPolicy) -> bool {
+    p.has_allow || p.has_deny
 }
 
 /// True if `ip` is permitted by `deny_cidrs` and `allow_cidrs` (deny takes precedence).

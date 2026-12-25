@@ -122,6 +122,7 @@ pub struct Config {
     pub pseudonym: str = "bloodbal"
     pub access_log: AccessLogFormat = .None
     pub proxy_protocol: bool = false
+    pub trust_unix_peers: bool = false
     pub trusted_proxies: Vec<str> = []
     pub allow_cidrs: Vec<str> = []
     pub deny_cidrs: Vec<str> = []
@@ -439,6 +440,7 @@ pub fn Config.from_toml(text: str) -> Config fails { ConfigError } {
     let pseudonym = doc.get_str("pseudonym") ?? "bloodbal"
     let access_log = parse_access_log_format(doc.get_str("access_log") ?? "none")?
     let proxy_protocol = doc.get_bool("proxy_protocol") ?? false
+    let trust_unix_peers = doc.get_bool("trust_unix_peers") ?? false
     let trusted_proxies = toml_str_list(doc, "trusted_proxies")?
     let allow_cidrs = toml_str_list(doc, "allow_cidrs")?
     let deny_cidrs = toml_str_list(doc, "deny_cidrs")?
@@ -579,6 +581,7 @@ pub fn Config.from_toml(text: str) -> Config fails { ConfigError } {
         pseudonym: move pseudonym,
         access_log,
         proxy_protocol,
+        trust_unix_peers,
         trusted_proxies: move trusted_proxies,
         allow_cidrs: move allow_cidrs,
         deny_cidrs: move deny_cidrs,

@@ -950,3 +950,66 @@ test "end-to-end multi-worker SO_REUSEPORT serves concurrent requests across 2 r
         assert a.requests_completed + b.requests_completed == 8u64
     }
 }
+
+priv fn run_xff_echo_backend(raw_listener: i32) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    let accepted = try std.sys.Net.accept(listener)
+    let .Ok(conn) = move accepted else { return }
+    defer { std.sys.Net.close_quiet(move conn) }
+    let buf = std.bytes.Bytes.new()
+    let got = read_mock_req(conn, mut buf)
+    if got is .Some((head, raw_vec, _body)) {
+        let raw_slice = raw_vec.view_of()
+        let xff = match h1.find_header(head.headers, raw_slice, "x-forwarded-for") {
+            .Some(sp) => std.bytes.to_str(sp.slice(raw_slice)) ?? ""
+            .None => "none"
+        }
+        let body = "xff=$xff"
+        let resp = std.bytes.Bytes.new()
+        resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
+        resp.push_u64(body.len())
+        resp.push_str("\r\nConnection: close\r\n\r\n")
+        resp.push_str(body)
+        std.sys.Net.send(conn, resp.view_of()) ?? ()
+    }
+}
+
+test "security: PROXY UNKNOWN fails closed with ACLs and strips spoofed X-Forwarded-For without ACLs" {
+    // 1. With allow_cidrs configured, PROXY UNKNOWN must be denied (connection closed without response).
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+        let toml_acl = "listen = \"127.0.0.1:$proxy_port\"\nproxy_protocol = true\ntrusted_proxies = [\"127.0.0.1/32\"]\nallow_cidrs = [\"127.0.0.1/32\", \"10.0.0.0/8\"]\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
+        let stop = std.sync.Atomic.new(false)
+        let (denied_resp, stats) = scope {
+            let t_proxy = fork { run_proxy_raw(toml_acl, proxy_raw, stop)? }
+            let r = roundtrip_close(proxy_port, "PROXY UNKNOWN\r\nGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            stop.store(true, .Release)
+            let st = std.tasks.Task.join(move t_proxy)
+            (move r, move st)
+        }
+        close_raw_net(up_raw)
+        assert denied_resp.is_empty()
+        let st = stats?
+        assert st.connections_denied >= 1u64
+    }
+
+    // 2. Without ACLs, PROXY UNKNOWN clears peer & trusted_peer so client X-Forwarded-For is stripped.
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+        let toml_no_acl = "listen = \"127.0.0.1:$proxy_port\"\nproxy_protocol = true\ntrusted_proxies = [\"127.0.0.1/32\"]\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
+        let stop = std.sync.Atomic.new(false)
+        let (resp, _stats) = scope {
+            let t_up = fork { run_xff_echo_backend(up_raw) }
+            let t_proxy = fork { run_proxy_raw(toml_no_acl, proxy_raw, stop)? }
+            let r = roundtrip_close(proxy_port, "PROXY UNKNOWN\r\nGET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 9.9.9.9\r\nConnection: close\r\n\r\n")
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let st = std.tasks.Task.join(move t_proxy)
+            (move r, move st)
+        }
+        assert resp.ends_with("\r\n\r\nxff=none")
+    }
+}
