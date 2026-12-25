@@ -21,8 +21,9 @@ priv const INTEREST_W: u8 = 2u8
 priv const INTEREST_RW: u8 = 3u8
 priv const SWEEP_INTERVAL_MS: u64 = 100u64
 priv const HC_TICK_INTERVAL_MS: u64 = 25u64
-priv const BACKPRESSURE_WATERMARK: u64 = 65_536u64
-priv const IO_CHUNK_BYTES: u64 = 16_384u64
+priv const BACKPRESSURE_WATERMARK: u64 = 262_144u64
+priv const IO_CHUNK_BYTES: u64 = 65_536u64
+priv const MAX_RELAY_DRAIN_STEPS: u32 = 8u32
 priv const POLL_SLICE_NS: u64 = 25_000_000u64 // 25 ms tick for timeouts & graceful stop checks
 priv const MAX_UPSTREAM_ATTEMPTS: u32 = 2u32
 priv const MAX_INTERIM_RESPONSES: u32 = 8u32
@@ -1593,12 +1594,47 @@ priv fn advance_resp_body(
             let avail = eng.slots[s].u_rx.len()
             let take = if avail < remaining { avail } else { remaining }
             if take > 0u64 {
-                eng.slots[s].c_tx.push_bytes(eng.slots[s].u_rx.view_of()[0..take])
-                eng.slots[s].resp_bytes_sent = eng.slots[s].resp_bytes_sent + take
-                consume_bytes(mut eng.slots[s].u_rx, take)
-                let left = remaining - take
-                eng.slots[s].resp_relay = .Fixed { remaining: left }
-                left == 0u64
+                if eng.slots[s].c_tx.is_empty() && take == avail {
+                    // Zero-copy direct flush from u_rx -> client_fd (avoids u_rx -> c_tx memcpy!).
+                    let direct = flush_buf(eng.slots[s].client_fd, mut eng.slots[s].u_rx)
+                    match direct {
+                        .Moved { bytes } => {
+                            if bytes > 0u64 {
+                                eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
+                                eng.slots[s].resp_bytes_sent = eng.slots[s].resp_bytes_sent + bytes
+                            }
+                            let left_in_urx = eng.slots[s].u_rx.len()
+                            if left_in_urx > 0u64 {
+                                // Client hit backpressure: stage remaining bytes in c_tx so u_rx stays empty.
+                                eng.slots[s].c_tx.push_bytes(eng.slots[s].u_rx.view_of())
+                                eng.slots[s].resp_bytes_sent = eng.slots[s].resp_bytes_sent + left_in_urx
+                                eng.slots[s].u_rx.clear()
+                            }
+                            let left = remaining - take
+                            eng.slots[s].resp_relay = .Fixed { remaining: left }
+                            left == 0u64
+                        }
+                        .Blocked => {
+                            eng.slots[s].c_tx.push_bytes(eng.slots[s].u_rx.view_of())
+                            eng.slots[s].resp_bytes_sent = eng.slots[s].resp_bytes_sent + take
+                            eng.slots[s].u_rx.clear()
+                            let left = remaining - take
+                            eng.slots[s].resp_relay = .Fixed { remaining: left }
+                            left == 0u64
+                        }
+                        .Ended | .Failed => {
+                            close_slot(mut eng, mut poll, s, now)
+                            return
+                        }
+                    }
+                } else {
+                    eng.slots[s].c_tx.push_bytes(eng.slots[s].u_rx.view_of()[0..take])
+                    eng.slots[s].resp_bytes_sent = eng.slots[s].resp_bytes_sent + take
+                    consume_bytes(mut eng.slots[s].u_rx, take)
+                    let left = remaining - take
+                    eng.slots[s].resp_relay = .Fixed { remaining: left }
+                    left == 0u64
+                }
             } else {
                 remaining == 0u64
             }
@@ -2295,21 +2331,36 @@ priv fn on_slot_event(
     }
 
     if phase == .RelayRespBody {
-        let got_eof = match recv_some(eng.slots[s].upstream_fd, mut eng.slots[s].u_rx, IO_CHUNK_BYTES) {
-            .Moved { bytes } => {
-                if bytes > 0u64 {
-                    eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
-                }
-                false
+        for step in 0u32..MAX_RELAY_DRAIN_STEPS {
+            if eng.slots[s].phase != .RelayRespBody || eng.slots[s].upstream_fd < 0i32 || eng.slots[s].c_tx.len() >= BACKPRESSURE_WATERMARK {
+                break
             }
-            .Blocked => dead
-            .Ended => true
-            .Failed => {
-                close_slot(mut eng, mut poll, s, now)
-                return
+            match recv_some(eng.slots[s].upstream_fd, mut eng.slots[s].u_rx, IO_CHUNK_BYTES) {
+                .Moved { bytes } => {
+                    if bytes > 0u64 {
+                        eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
+                    }
+                    advance_resp_body(mut eng, mut poll, s, false, now)
+                    if bytes < IO_CHUNK_BYTES || eng.slots[s].phase != .RelayRespBody || !eng.slots[s].c_tx.is_empty() {
+                        break
+                    }
+                }
+                .Blocked => {
+                    if step == 0u32 && dead {
+                        advance_resp_body(mut eng, mut poll, s, true, now)
+                    }
+                    break
+                }
+                .Ended => {
+                    advance_resp_body(mut eng, mut poll, s, true, now)
+                    break
+                }
+                .Failed => {
+                    close_slot(mut eng, mut poll, s, now)
+                    return
+                }
             }
         }
-        advance_resp_body(mut eng, mut poll, s, got_eof, now)
         sync_interests(mut eng, mut poll, s)
     }
 }

@@ -172,13 +172,13 @@ pub fn step_of_io_err(err: std.sys.IoError) -> IoStep {
     }
 }
 
-/// Sends up to 64 KiB of `file` to `sock_fd` using `std.sys.Net.sendfile` (kernel zero-copy
+/// Sends up to 256 KiB of `file` to `sock_fd` using `std.sys.Net.sendfile` (kernel zero-copy
 /// with automatic `Fs.read_at` fallback on virtual/simulated descriptors).
 pub fn sendfile_step(sock_fd: i32, mut file: FileStream) -> IoStep needs { std.sys.Net, std.sys.Fs } {
     if file.remaining == 0u64 {
         return .Ended
     }
-    let chunk = if file.remaining < 65_536u64 { file.remaining } else { 65_536u64 }
+    let chunk = if file.remaining < 262_144u64 { file.remaining } else { 262_144u64 }
     let s = std.os.from_raw(sock_fd)
     let f = std.os.from_raw(file.fd)
     let step: IoStep = try {
