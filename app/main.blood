@@ -87,11 +87,7 @@ priv fn poke_wake(raw_fd: i32, wake_byte: std.bytes.Bytes) needs { std.sys.Net }
         return
     }
     let f = std.os.from_raw(raw_fd)
-    try {
-        let _ = std.sys.Net.send_from(f, wake_byte, 0u64)?
-    } catch {
-        std.sys.IoError { .. } => ()
-    }
+    let _ = std.sys.Net.send_from(f, wake_byte, 0u64) ?? 0u64
     let _ = std.os.into_raw(move f)
 }
 
