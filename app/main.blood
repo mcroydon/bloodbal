@@ -105,6 +105,7 @@ priv fn close_raw_sock(raw_fd: i32) needs { std.sys.Net } {
 /// Runs one worker reactor in multi-worker round-robin handoff mode.
 priv fn run_worker(
     worker_id: u32,
+    n_workers: u32,
     is_unix: bool,
     raw_wake_r: i32,
     inbox: std.sync.Channel<i32>,
@@ -135,6 +136,9 @@ priv fn run_worker(
         if worker_id > 0u32 {
             cfg.admin = .None
         }
+        // Divide global max_connections across workers so --workers N honors the configured connection budget.
+        let per_worker = (cfg.limits.max_connections + n_workers - 1u32) / n_workers
+        cfg.limits.max_connections = if per_worker > 0u32 { per_worker } else { 1u32 }
         engine.Engine.new(move cfg)?
     } catch {
         proxy.ConfigError { message } => {
@@ -169,6 +173,8 @@ priv fn run_worker(
                         if worker_id > 0u32 {
                             next_cfg.admin = .None
                         }
+                        let pw = (next_cfg.limits.max_connections + n_workers - 1u32) / n_workers
+                        next_cfg.limits.max_connections = if pw > 0u32 { pw } else { 1u32 }
                         move next_cfg
                     } catch {
                         proxy.ConfigError { .. } => return engine.LoopAction.ReloadFailed
@@ -261,11 +267,13 @@ pub fn main() -> u8 needs {
             }
 
             let n_workers = parsed.workers
+            let per_w_max = ((eng.config.limits.max_connections + n_workers - 1u32) / n_workers).to_u64()
+            let ch_cap = if per_w_max > 64u64 { per_w_max } else { 64u64 }
             let channels: Vec<std.sync.Channel<i32>> = Vec.with_capacity(n_workers.to_u64())
             let wake_rs: Vec<i32> = Vec.with_capacity(n_workers.to_u64())
             let wake_ws: Vec<i32> = Vec.with_capacity(n_workers.to_u64())
             for _wi in 0u32..n_workers {
-                channels.push(std.sync.Channel.unbounded<i32>())
+                channels.push(std.sync.Channel.new<i32>(ch_cap))
                 let pair_res = try std.sys.Unix.pair_nonblocking()
                 match move pair_res {
                     .Ok((wr, ww)) => {
@@ -311,7 +319,7 @@ pub fn main() -> u8 needs {
                     for wi in 0u32..n_workers {
                         let wr_raw = wake_rs[wi.to_u64()]
                         let t = fork {
-                            run_worker(wi, is_unix, wr_raw, channels[wi.to_u64()], cfg_p, lis_p, up_p, adm_p, log_p, allow_nl, drain_ms, stop_flag, reload_gen)?
+                            run_worker(wi, n_workers, is_unix, wr_raw, channels[wi.to_u64()], cfg_p, lis_p, up_p, adm_p, log_p, allow_nl, drain_ms, stop_flag, reload_gen)?
                         }
                         tasks.push(move t)
                     }
@@ -358,7 +366,7 @@ pub fn main() -> u8 needs {
                                 let raw_client = std.os.into_raw(move client_fd)
                                 let target = rr % nw_u64
                                 rr = rr + 1u64
-                                if std.sync.Channel.send(channels[target], raw_client).is_err() {
+                                if std.sync.Channel.try_send(channels[target], raw_client).is_err() {
                                     close_raw_sock(raw_client)
                                 } else {
                                     woken[target] = true

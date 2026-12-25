@@ -164,7 +164,17 @@ pub fn IdlePool.evict_expired(mut p: IdlePool, mut poll: std.sys.Poller, now_ms:
     }
 }
 
-/// Closes every pooled upstream socket (used on graceful shutdown).
+/// Evicts, deregisters from `poll`, and closes every pooled upstream socket (used on reload/shutdown).
+pub fn IdlePool.evict_all(mut p: IdlePool, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0u64..p.entries.len() {
+        let fd = p.entries[i].fd
+        poll_drop(mut poll, fd)
+        close_raw_net(fd)
+    }
+    p.entries.clear()
+}
+
+/// Closes every pooled upstream socket (used on graceful shutdown outside a poller).
 pub fn IdlePool.close_all(mut p: IdlePool) needs { std.sys.Net } {
     for i in 0u64..p.entries.len() {
         close_raw_net(p.entries[i].fd)

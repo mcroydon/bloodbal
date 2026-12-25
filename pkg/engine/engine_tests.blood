@@ -1279,3 +1279,78 @@ test "security: global max_total_spool_bytes cap rejects oversized spooled uploa
         assert r_ok.ends_with("\r\n\r\nlen=300 first=83 last=83")
     }
 }
+
+priv fn run_ka_xff_backend(raw_listener: i32) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    let acc = try std.sys.Net.accept(listener)
+    let .Ok(conn) = move acc else { return }
+    defer { std.sys.Net.close_quiet(move conn) }
+    let buf = std.bytes.Bytes.new()
+    for _ in 0u64..2u64 {
+        let got = read_mock_req(conn, mut buf)
+        let .Some((head, raw_vec, _body)) = move got else { break }
+        let raw_slice = raw_vec.view_of()
+        let xff = match h1.find_header(head.headers, raw_slice, "x-forwarded-for") {
+            .Some(sp) => std.bytes.to_str(sp.slice(raw_slice)) ?? ""
+            .None => "none"
+        }
+        let fwd = match h1.find_header(head.headers, raw_slice, "forwarded") {
+            .Some(sp) => std.bytes.to_str(sp.slice(raw_slice)) ?? ""
+            .None => "none"
+        }
+        let body = "xff=$xff|fwd=$fwd"
+        let resp = std.bytes.Bytes.new()
+        resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
+        resp.push_u64(body.len())
+        resp.push_str("\r\nConnection: keep-alive\r\n\r\n")
+        resp.push_str(body)
+        std.sys.Net.send(conn, resp.view_of()) ?? ()
+    }
+}
+
+test "security: keep-alive requests preserve peer X-Forwarded-For and Forwarded across exchanges" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let (r1, r2) = scope {
+            let t_up = fork { run_ka_xff_backend(up_raw) }
+            let t_proxy = fork { run_proxy_raw(toml_cfg, proxy_raw, stop)? }
+
+            let addr = std.sys.SocketAddr.localhost(proxy_port)
+            let got1 = ""
+            let got2 = ""
+            let conn_res = try std.sys.Net.connect(addr, .None)
+            if move conn_res is .Ok(c) {
+                let _ = try std.sys.Net.send(
+                    c,
+                    std.bytes.of_str("GET /one HTTP/1.1\r\nHost: a.test\r\nX-Forwarded-For: 6.6.6.6\r\nConnection: keep-alive\r\n\r\n"),
+                )
+                let rx1 = std.bytes.Bytes.new()
+                let _ = read_until(c, mut rx1, "host=\"a.test\"")
+                got1 = rx1.to_str() ?? ""
+
+                let _ = try std.sys.Net.send(
+                    c,
+                    std.bytes.of_str("GET /two HTTP/1.1\r\nHost: b.test\r\nX-Forwarded-For: 7.7.7.7\r\nConnection: close\r\n\r\n"),
+                )
+                got2 = read_all_str(c)
+                std.sys.Net.close_quiet(move c)
+            }
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let _ = std.tasks.Task.join(move t_proxy)
+            (move got1, move got2)
+        }
+
+        // Request 1 and Request 2 on the same keep-alive socket must BOTH carry real peer IP and strip spoofed XFF.
+        assert r1.contains("xff=127.0.0.1|fwd=for=127.0.0.1;proto=http;host=\"a.test\"")
+        assert !r1.contains("6.6.6.6")
+        assert r2.contains("xff=127.0.0.1|fwd=for=127.0.0.1;proto=http;host=\"b.test\"")
+        assert !r2.contains("7.7.7.7")
+    }
+}

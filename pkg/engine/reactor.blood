@@ -735,7 +735,6 @@ priv fn reset_for_next_request(mut eng: Engine, s: u64, now: u64) needs { std.sy
     eng.slots[s].u_tx.clear()
     eng.slots[s].u_tx_ready = false
     eng.slots[s].u_tx_sent = 0u64
-    eng.slots[s].peer_ip_str = ""
     eng.slots[s].req_body.clear()
     release_slot_spool(mut eng, s)
     eng.slots[s].req_fwd_headers.clear()
@@ -1570,6 +1569,11 @@ priv fn finish_exchange(
     if eng.slots[s].req_keep_alive {
         reset_for_next_request(mut eng, s, now)
         if !eng.slots[s].c_rx.is_empty() {
+            // Tighten idle deadline to header_timeout_ms when pipelined bytes are already buffered (anti-Slowloris).
+            let hdr_dl = now + eng.config.limits.header_timeout_ms
+            if eng.slots[s].deadline_ms == 0u64 || hdr_dl < eng.slots[s].deadline_ms {
+                eng.slots[s].deadline_ms = hdr_dl
+            }
             try_parse_request(mut eng, mut poll, s, now)
         }
     } else {
@@ -2630,6 +2634,7 @@ priv fn serve_event_loop(
                     poll_drop(mut poll, raw_handoff_wake)
                 }
                 .Reload { config: next_cfg } => {
+                    eng.idle_pool.evict_all(mut poll)
                     let res = try eng.reload_config(move next_cfg)
                     if res.is_err() {
                         eng.stats.reloads_failed = eng.stats.reloads_failed + 0u64
@@ -2769,7 +2774,7 @@ priv fn serve_event_loop(
     for s in 0u64..eng.slots.len() {
         close_slot(mut eng, mut poll, s, end_now)
     }
-    eng.idle_pool.close_all()
+    eng.idle_pool.evict_all(mut poll)
     std.sys.Poll.close(mut poll) ?? ()
     close_raw_net(raw_handoff_wake)
     close_raw_net(raw_admin)
