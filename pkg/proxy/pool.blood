@@ -1,0 +1,316 @@
+/// Upstream pool state machine: Smooth Weighted Round-Robin, Weighted Least-Connections,
+/// EWMA latency selection, passive health ejection with half-open recovery, Perlbal-style
+/// live drain/weight controls, and RFC 9110 §9.2.2 idempotent stale-connection retry policy.
+///
+/// Pure sans-I/O (`caps: []`, zero `unsafe`). All time values are caller-supplied milliseconds
+/// or microseconds so pool behavior is 100% deterministic under `SimNet` and unit tests.
+namespace proxy
+
+/// Live runtime state of a single upstream backend inside an `UpstreamPool`.
+@derive(Eq, Show)
+pub struct BackendState {
+    pub addr: BackendAddr
+    pub weight: u32
+    pub max_conns: u32
+    pub active_conns: u32
+    pub current_weight: i64
+    pub consecutive_failures: u32
+    pub ejected_until_ms: u64
+    pub ewma_us: u64
+    pub has_latency_sample: bool
+    pub total_requests: u64
+    pub total_errors: u64
+    pub draining: bool
+}
+
+/// Snapshot of a backend's health and load for admin/metrics reporting.
+@derive(Eq, Show, Copy)
+pub struct BackendStats {
+    pub active_conns: u32
+    pub weight: u32
+    pub consecutive_failures: u32
+    pub ejected: bool
+    pub draining: bool
+    pub ewma_us: u64
+    pub total_requests: u64
+    pub total_errors: u64
+}
+
+/// Pure sans-I/O upstream backend pool.
+pub struct UpstreamPool {
+    pub name: str
+    pub balance: LoadBalance
+    pub max_failures: u32
+    pub eject_ms: u64
+    pub max_idle_per_backend: u32
+    pub idle_timeout_ms: u64
+    pub allow_reproxy: bool
+    pub retry_idempotent: bool
+    pub backends: Vec<BackendState>
+}
+
+/// Constructs an `UpstreamPool` from a validated `PoolConfig`.
+pub fn UpstreamPool.from_config(config: PoolConfig) -> UpstreamPool {
+    let backends: Vec<BackendState> = []
+    for i in 0u64..config.backends.len() {
+        let bo = config.backends.get_view(i)
+        if bo is .Some(b) {
+            let addr_clone = match b.addr {
+                .Tcp { addr } => BackendAddr.Tcp { addr }
+                .Unix { path } => BackendAddr.Unix { path: path.clone() }
+            }
+            backends.push(BackendState {
+                addr: move addr_clone,
+                weight: if b.weight == 0u32 { 1u32 } else { b.weight },
+                max_conns: b.max_conns,
+                active_conns: 0u32,
+                current_weight: 0i64,
+                consecutive_failures: 0u32,
+                ejected_until_ms: 0u64,
+                ewma_us: 1000u64,
+                has_latency_sample: false,
+                total_requests: 0u64,
+                total_errors: 0u64,
+                draining: false,
+            })
+        }
+    }
+    UpstreamPool {
+        name: config.name.clone(),
+        balance: config.balance,
+        max_failures: config.max_failures,
+        eject_ms: config.eject_ms,
+        max_idle_per_backend: config.max_idle_per_backend,
+        idle_timeout_ms: config.idle_timeout_ms,
+        allow_reproxy: config.allow_reproxy,
+        retry_idempotent: config.retry_idempotent,
+        backends: move backends,
+    }
+}
+
+/// True if backend `b` is currently eligible to receive a new request at `now_ms`.
+priv fn is_eligible(b: BackendState, idx: u32, now_ms: u64, exclude: Option<u32>) -> bool {
+    if exclude is .Some(ex) {
+        if ex == idx {
+            return false
+        }
+    }
+    if b.draining {
+        return false
+    }
+    if b.max_conns > 0u32 && b.active_conns >= b.max_conns {
+        return false
+    }
+    if b.ejected_until_ms > 0u64 && now_ms < b.ejected_until_ms {
+        return false
+    }
+    true
+}
+
+/// Number of non-draining, non-ejected backends at `now_ms`.
+pub fn UpstreamPool.healthy_count(p: UpstreamPool, now_ms: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0u64..p.backends.len() {
+        let bo = p.backends.get_view(i)
+        if bo is .Some(b) {
+            if !b.draining && (b.ejected_until_ms == 0u64 || now_ms >= b.ejected_until_ms) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Picks the best eligible backend according to `p.balance` and increments its active count.
+/// Pass `exclude: .Some(failed_idx)` on retry so retries prefer a different backend.
+pub fn UpstreamPool.pick(mut p: UpstreamPool, now_ms: u64, exclude: Option<u32>) -> Option<u32> {
+    let n = p.backends.len()
+    if n == 0 {
+        return .None
+    }
+    let chosen: Option<u32> = match p.balance {
+        .RoundRobin => {
+            // Nginx smooth weighted round-robin over eligible backends.
+            let total_weight: i64 = 0
+            let best: Option<u32> = .None
+            let best_cw: i64 = 0
+            for i in 0u64..n {
+                let idx = i.to_u32()
+                if is_eligible(p.backends[i], idx, now_ms, exclude) {
+                    let w = p.backends[i].weight.to_i64()
+                    p.backends[i].current_weight = p.backends[i].current_weight + w
+                    total_weight = total_weight + w
+                    let cw = p.backends[i].current_weight
+                    if best is .None || cw > best_cw {
+                        best = .Some(idx)
+                        best_cw = cw
+                    }
+                }
+            }
+            if best is .Some(bi) {
+                let bi_u = bi.to_u64()
+                p.backends[bi_u].current_weight = p.backends[bi_u].current_weight - total_weight
+            }
+            best
+        }
+        .LeastConn => {
+            // Minimize `(active_conns) / weight` via exact cross-multiplication.
+            let best: Option<u32> = .None
+            let best_active: u64 = 0
+            let best_weight: u64 = 1
+            for i in 0u64..n {
+                let idx = i.to_u32()
+                if is_eligible(p.backends[i], idx, now_ms, exclude) {
+                    let a = p.backends[i].active_conns.to_u64()
+                    let w = p.backends[i].weight.to_u64()
+                    if best is .None || (a * best_weight) < (best_active * w) {
+                        best = .Some(idx)
+                        best_active = a
+                        best_weight = w
+                    }
+                }
+            }
+            best
+        }
+        .Ewma => {
+            // Minimize predicted load `(ewma_us + 1) * (active_conns + 1) / weight`.
+            let best: Option<u32> = .None
+            let best_num: u64 = 0
+            let best_weight: u64 = 1
+            for i in 0u64..n {
+                let idx = i.to_u32()
+                if is_eligible(p.backends[i], idx, now_ms, exclude) {
+                    let ewma = if p.backends[i].ewma_us > 1_000_000_000u64 {
+                        1_000_000_000u64
+                    } else {
+                        p.backends[i].ewma_us
+                    }
+                    let num = (ewma + 1u64) * (p.backends[i].active_conns.to_u64() + 1u64)
+                    let w = p.backends[i].weight.to_u64()
+                    if best is .None || (num / w) < (best_num / best_weight) {
+                        best = .Some(idx)
+                        best_num = num
+                        best_weight = w
+                    }
+                }
+            }
+            best
+        }
+    }
+
+    if chosen is .Some(bi) {
+        let i = bi.to_u64()
+        p.backends[i].active_conns = p.backends[i].active_conns + 1u32
+        p.backends[i].total_requests = p.backends[i].total_requests + 1u64
+    }
+    chosen
+}
+
+/// Records a successful exchange on backend `idx`, updating EWMA latency and clearing ejection.
+pub fn UpstreamPool.release_ok(mut p: UpstreamPool, idx: u32, latency_us: u64) {
+    let i = idx.to_u64()
+    if i >= p.backends.len() {
+        return
+    }
+    if p.backends[i].active_conns > 0u32 {
+        p.backends[i].active_conns = p.backends[i].active_conns - 1u32
+    }
+    p.backends[i].consecutive_failures = 0u32
+    p.backends[i].ejected_until_ms = 0u64
+    let sample = if latency_us > 1_000_000_000u64 { 1_000_000_000u64 } else { latency_us }
+    if !p.backends[i].has_latency_sample {
+        p.backends[i].ewma_us = sample
+        p.backends[i].has_latency_sample = true
+    } else {
+        // Pure integer EWMA (alpha = 1/8): `(7 * old + new) / 8`
+        p.backends[i].ewma_us = (p.backends[i].ewma_us * 7u64 + sample) / 8u64
+    }
+}
+
+/// Records a failed exchange on backend `idx`, ejecting it when `consecutive_failures >= max_failures`.
+pub fn UpstreamPool.release_err(mut p: UpstreamPool, idx: u32, now_ms: u64) {
+    let i = idx.to_u64()
+    if i >= p.backends.len() {
+        return
+    }
+    if p.backends[i].active_conns > 0u32 {
+        p.backends[i].active_conns = p.backends[i].active_conns - 1u32
+    }
+    p.backends[i].total_errors = p.backends[i].total_errors + 1u64
+    p.backends[i].consecutive_failures = p.backends[i].consecutive_failures + 1u32
+    if p.max_failures > 0u32 && p.backends[i].consecutive_failures >= p.max_failures {
+        let until = if now_ms <= std.u64.MAX - p.eject_ms {
+            now_ms + p.eject_ms
+        } else {
+            std.u64.MAX
+        }
+        p.backends[i].ejected_until_ms = until
+    }
+}
+
+/// Perlbal-style live admin control: mark backend `idx` as draining (stops receiving new traffic).
+pub fn UpstreamPool.set_draining(mut p: UpstreamPool, idx: u32, draining: bool) -> bool {
+    let i = idx.to_u64()
+    if i >= p.backends.len() {
+        return false
+    }
+    p.backends[i].draining = draining
+    true
+}
+
+/// Perlbal-style live admin control: adjust backend `idx` weight (`weight >= 1`).
+pub fn UpstreamPool.set_weight(mut p: UpstreamPool, idx: u32, weight: u32) -> bool {
+    let i = idx.to_u64()
+    if i >= p.backends.len() || weight == 0u32 {
+        return false
+    }
+    p.backends[i].weight = weight
+    true
+}
+
+/// Returns a point-in-time stats snapshot for backend `idx`.
+pub fn UpstreamPool.stats(p: UpstreamPool, idx: u32, now_ms: u64) -> Option<BackendStats> {
+    let i = idx.to_u64()
+    if i >= p.backends.len() {
+        return .None
+    }
+    let bo = p.backends.get_view(i)
+    match bo {
+        .Some(b) => .Some(BackendStats {
+            active_conns: b.active_conns,
+            weight: b.weight,
+            consecutive_failures: b.consecutive_failures,
+            ejected: b.ejected_until_ms > 0u64 && now_ms < b.ejected_until_ms,
+            draining: b.draining,
+            ewma_us: b.ewma_us,
+            total_requests: b.total_requests,
+            total_errors: b.total_errors,
+        })
+        .None => .None
+    }
+}
+
+/// Decides whether a failed upstream attempt may be retried safely per RFC 9110 §9.2.2.
+///
+/// Rules:
+/// - Never retries after response headers/body began (`ResetMidBody`, `BadResponse`, `HeaderTimeout`).
+/// - Never retries on `ClientAborted` or `PoolExhausted`.
+/// - Retries `ConnectFailed`, `ConnectTimeout`, or `StaleConnection` on idempotent methods
+///   when `p.retry_idempotent` is enabled and `attempt < max_attempts`.
+/// - For non-idempotent methods, retries ONLY `ConnectFailed` (zero bytes could ever have been sent).
+pub fn UpstreamPool.should_retry(
+    p: UpstreamPool,
+    method: h1.Method,
+    err: UpstreamError,
+    attempt: u32,
+    max_attempts: u32,
+) -> bool {
+    if attempt >= max_attempts {
+        return false
+    }
+    match err {
+        .ConnectFailed => true
+        .ConnectTimeout | .StaleConnection => p.retry_idempotent && method.is_idempotent()
+        .HeaderTimeout | .ResetMidBody | .BadResponse | .PoolExhausted | .ClientAborted => false
+    }
+}

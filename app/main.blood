@@ -1,0 +1,171 @@
+/// `bloodbal` — Pure-Blood HTTP/1.1 reverse proxy and internal reproxy.
+namespace bloodbal
+
+/// CLI options supporting both TOML configuration and zero-config one-liner mode.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "c", help: "Path to TOML configuration file", default: "")
+    config: str,
+    @cli.Command(short: "l", help: "Zero-config listen address (default 127.0.0.1:8080)", default: "127.0.0.1:8080")
+    listen: str,
+    @cli.Command(short: "u", help: "Zero-config upstream address (e.g. 127.0.0.1:3000)", default: "")
+    upstream: str,
+    @cli.Command(short: "a", help: "Optional admin control plane address (loopback TCP or unix:/path)", default: "")
+    admin: str,
+    @cli.Command(help: "Allow binding a non-loopback TCP address in zero-config mode", default: "false")
+    allow_non_loopback: bool,
+    @cli.Command(help: "Graceful shutdown drain timeout in milliseconds", default: "5000")
+    drain_ms: u64,
+    @cli.Command(help: "Validate configuration and exit", default: "false")
+    check_config: bool,
+    @cli.Command(help: "Launch interactive pkg/tui live dashboard against --admin", default: "false")
+    top: bool,
+}
+
+/// Loads and validates `proxy.Config` from either `--config` TOML or zero-config CLI flags.
+pub fn load_config(a: Args) -> proxy.Config needs { std.sys.Fs } fails { proxy.ConfigError, std.sys.IoError, std.Malformed } {
+    if !a.config.is_empty() {
+        let text = std.sys.Fs.read_text(a.config)?
+        let cfg = proxy.Config.from_toml(text)?
+        if !a.admin.is_empty() {
+            cfg.admin = .Some(proxy.parse_listen_addr(a.admin)?)
+            proxy.Config.validate(cfg)?
+        }
+        cfg
+    } else if !a.upstream.is_empty() {
+        let cfg = proxy.Config.zero_config(a.listen, a.upstream, a.allow_non_loopback)?
+        if !a.admin.is_empty() {
+            cfg.admin = .Some(proxy.parse_listen_addr(a.admin)?)
+            proxy.Config.validate(cfg)?
+        }
+        cfg
+    } else {
+        fail proxy.ConfigError.new("pass --config FILE or --upstream HOST:PORT")
+    }
+}
+
+/// Formats a startup summary for a validated `proxy.Config`.
+pub fn format_summary(config: proxy.Config) -> str {
+    let bind = match config.listen {
+        .Tcp { addr } => addr.text()
+        .Unix { path, mode: _ } => "unix:$path"
+    }
+    "bloodbal ${proxy.VERSION} (engine ${engine.VERSION}): listen=$bind pools=${config.pools.len()} routes=${config.routes.len()}"
+}
+
+/// Default `PeerInfo` layer for TCP listeners until `std.sys.Net.peer_addr` lands upstream (ADR-0006).
+priv layer LoopbackPeer: proxy.PeerInfo {
+    fn peer_identity(_fd: i32) -> proxy.PeerIdentity {
+        .Tcp { addr: std.sys.SocketAddr.localhost(0u16) }
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+} {
+    try {
+        let parsed = cli.parse<Args>(std.os.args())?
+        if parsed.top {
+            let admin_target = if !parsed.admin.is_empty() {
+                parsed.admin.clone()
+            } else if !parsed.config.is_empty() {
+                let cfg = load_config(parsed)?
+                match cfg.admin {
+                    .Some(.Tcp { addr }) => addr.text()
+                    .Some(.Unix { path, mode: _ }) => "unix:$path"
+                    .None => "127.0.0.1:9090"
+                }
+            } else {
+                "127.0.0.1:9090"
+            }
+            return provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+                run_dashboard(admin_target)?
+            }
+        }
+        let cfg = load_config(parsed)?
+        let summary = format_summary(cfg)
+        let eng = engine.Engine.new(move cfg)?
+        if parsed.check_config {
+            std.sys.Stdio.write_out("ok: $summary\n")?
+            return 0
+        }
+
+        let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+
+        std.sys.Stdio.eprintln("$summary")
+        let stats = provide { LoopbackPeer } {
+            eng.serve_controlled(parsed.drain_ms) { =>
+                match std.sys.Signals.try_recv(signals) ?? .None {
+                    .Some(.Int) | .Some(.Term) => engine.LoopAction.DrainAndStop
+                    .Some(.Hup) => {
+                        if parsed.config.is_empty() {
+                            std.sys.Stdio.eprintln("bloodbal: SIGHUP ignored (zero-config mode has no --config file)")
+                            engine.LoopAction.Continue
+                        } else {
+                            try {
+                                let next_cfg = load_config(parsed)?
+                                let next_summary = format_summary(next_cfg)
+                                std.sys.Stdio.eprintln("bloodbal: SIGHUP reloaded ($next_summary)")
+                                engine.LoopAction.Reload { config: move next_cfg }
+                            } catch {
+                                proxy.ConfigError { message } => {
+                                    std.sys.Stdio.eprintln("bloodbal: SIGHUP reload rejected (keeping active config): $message")
+                                    engine.LoopAction.ReloadFailed
+                                }
+                                std.sys.IoError { .. } => {
+                                    std.sys.Stdio.eprintln("bloodbal: SIGHUP reload failed to read config file (keeping active config)")
+                                    engine.LoopAction.ReloadFailed
+                                }
+                                std.Malformed { .. } => {
+                                    std.sys.Stdio.eprintln("bloodbal: SIGHUP reload rejected invalid UTF-8 (keeping active config)")
+                                    engine.LoopAction.ReloadFailed
+                                }
+                            }
+                        }
+                    }
+                    _ => engine.LoopAction.Continue
+                }
+            }?
+        }
+        std.sys.Stdio.eprintln(
+            "bloodbal: stopped (accepted=${stats.connections_accepted} ok=${stats.requests_completed} err=${stats.requests_failed} reproxy_files=${stats.reproxy_files_served} reproxy_urls=${stats.reproxy_urls_served} upgrades=${stats.upgrades_tunneled} reloads_ok=${stats.reloads_succeeded} reloads_err=${stats.reloads_failed})"
+        )
+        0
+    } catch {
+        proxy.ConfigError { message } => {
+            std.sys.Stdio.eprintln("bloodbal: config error: $message")
+            2
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodbal: I/O error")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bloodbal: config file is not valid UTF-8")
+            2
+        }
+        u => cli.report(u),
+    }
+}
+
+test "cli validates zero-config and TOML file under MemFs" {
+    provide { std.sys.MemFs } {
+        let a = cli.parse<Args>(["--listen", "127.0.0.1:8080", "--upstream", "127.0.0.1:3000", "--check-config"])?
+        let cfg = load_config(a)?
+        assert format_summary(cfg).contains("listen=127.0.0.1:8080")
+
+        let toml_text = "listen = \"127.0.0.1:9090\"\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:4000\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
+        std.sys.write_text("proxy.toml", toml_text)?
+        let b = cli.parse<Args>(["-c", "proxy.toml", "--check-config"])?
+        let cfg2 = load_config(b)?
+        assert format_summary(cfg2).contains("listen=127.0.0.1:9090")
+    }
+}

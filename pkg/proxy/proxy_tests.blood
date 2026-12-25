@@ -1,0 +1,314 @@
+/// Unit tests for `pkg/proxy`: TOML/zero-config validation, Host+Radix routing,
+/// CIDR PeerPolicy ACLs, and UpstreamPool (Smooth WRR, LeastConn, EWMA, health, retry).
+namespace proxy
+
+priv fn b(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "zero-config creates valid loopback proxy and rejects non-loopback by default" {
+    let cfg = Config.zero_config("127.0.0.1:8080", "127.0.0.1:3000")?
+    assert cfg.pools.len() == 1
+    assert cfg.routes.len() == 1
+
+    // ADR-0002: refusing 0.0.0.0 without explicit allow_non_loopback
+    let denied = try Config.zero_config("0.0.0.0:8080", "127.0.0.1:3000", false)
+    assert denied.is_err()
+
+    // Explicit opt-in succeeds
+    let allowed = Config.zero_config("0.0.0.0:8080", "127.0.0.1:3000", true)?
+    assert allowed.allow_non_loopback
+
+    // Unix listen and backend sockets succeed
+    let unix_cfg = Config.zero_config("unix:/tmp/bloodbal.sock", "unix:/tmp/app.sock")?
+    assert match unix_cfg.listen {
+        .Unix { path, mode } => path == "/tmp/bloodbal.sock" && mode == 384u32
+        _ => false
+    }
+}
+
+test "TOML config parses full multi-pool, routes, reproxy, and limits" {
+    let text = """
+listen = "127.0.0.1:8080"
+pseudonym = "bloodbal-edge"
+proxy_protocol = true
+trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]
+allow_cidrs = ["10.0.0.0/8", "127.0.0.0/8"]
+deny_cidrs = ["10.99.0.0/16"]
+
+[[pools]]
+name = "api"
+balance = "ewma"
+allow_reproxy = true
+max_failures = 2
+eject_ms = 5000
+backends = [
+  { addr = "127.0.0.1:3001", weight = 3, max_conns = 100 },
+  "127.0.0.1:3002",
+]
+
+[[pools]]
+name = "web"
+balance = "least_conn"
+backends = ["unix:/tmp/web.sock"]
+
+[[routes]]
+host = "api.example.com"
+path_prefix = "/v1"
+pool = "api"
+strip_prefix = true
+
+[[routes]]
+host = "*.example.com"
+path_prefix = "/"
+pool = "web"
+
+[reproxy]
+max_hops = 2
+allowed_hosts = ["storage.internal:9000"]
+allowed_cidrs = ["10.20.0.0/16"]
+
+[[reproxy.mounts]]
+prefix = "/internal/media/"
+root_dir = "/var/media"
+
+[limits]
+max_connections = 2048
+max_body_bytes = 1048576
+"""
+    let cfg = Config.from_toml(text)?
+    assert cfg.pseudonym == "bloodbal-edge"
+    assert cfg.proxy_protocol
+    assert cfg.pools.len() == 2
+    assert cfg.routes.len() == 2
+    assert cfg.pools[0].balance == .Ewma
+    assert cfg.pools[0].allow_reproxy
+    assert cfg.pools[0].backends.len() == 2
+    assert cfg.pools[0].backends[0].weight == 3u32
+    assert cfg.pools[1].balance == .LeastConn
+    assert cfg.reproxy.mounts.len() == 1
+    assert cfg.limits.max_connections == 2048u32
+}
+
+test "TOML config rejects proxy_protocol without trusted_proxies and unknown pools" {
+    let no_tp = """
+listen = "127.0.0.1:8080"
+proxy_protocol = true
+[[pools]]
+name = "p"
+backends = ["127.0.0.1:3000"]
+[[routes]]
+path_prefix = "/"
+pool = "p"
+"""
+    assert (try Config.from_toml(no_tp)).is_err()
+
+    let bad_pool = """
+listen = "127.0.0.1:8080"
+[[pools]]
+name = "p"
+backends = ["127.0.0.1:3000"]
+[[routes]]
+path_prefix = "/"
+pool = "missing"
+"""
+    assert (try Config.from_toml(bad_pool)).is_err()
+
+    // Admin listener must never bind non-loopback TCP (ADR-0002)
+    let bad_admin = """
+listen = "127.0.0.1:8080"
+admin = "0.0.0.0:9090"
+[[pools]]
+name = "p"
+backends = ["127.0.0.1:3000"]
+[[routes]]
+path_prefix = "/"
+pool = "p"
+"""
+    assert (try Config.from_toml(bad_admin)).is_err()
+}
+
+test "PeerPolicy enforces deny-over-allow CIDR precedence and trusted_proxies (IPv4 + IPv6)" {
+    let cfg = Config {
+        listen: parse_listen_addr("127.0.0.1:8080")?,
+        trusted_proxies: ["127.0.0.1/32", "2001:db8::/32"],
+        allow_cidrs: ["10.0.0.0/8", "2001:db8::/32"],
+        deny_cidrs: ["10.10.0.0/16"],
+        pools: [PoolConfig { name: "p", backends: [BackendConfig { addr: parse_backend_addr("127.0.0.1:3000")? }] }],
+        routes: [RouteConfig { pool: "p" }],
+    }
+    let pol = PeerPolicy.from_config(cfg)?
+
+    let ok_v4 = std.sys.IpAddr.parse("10.1.2.3")?
+    let denied_v4 = std.sys.IpAddr.parse("10.10.5.6")?
+    let outside_v4 = std.sys.IpAddr.parse("192.168.1.1")?
+    let ok_v6 = std.sys.IpAddr.parse("2001:db8::42")?
+
+    assert pol.is_allowed(ok_v4)
+    assert !pol.is_allowed(denied_v4)
+    assert !pol.is_allowed(outside_v4)
+    assert pol.is_allowed(ok_v6)
+
+    assert pol.is_trusted_proxy(std.sys.IpAddr.parse("127.0.0.1")?)
+    assert pol.is_trusted_proxy(ok_v6)
+    assert !pol.is_trusted_proxy(ok_v4)
+}
+
+test "Router resolves exact host > wildcard > default, enforces segment boundaries, strips prefix, and blocks traversal" {
+    let cfg = Config {
+        listen: parse_listen_addr("127.0.0.1:8080")?,
+        pools: [
+            PoolConfig { name: "root", backends: [BackendConfig { addr: parse_backend_addr("127.0.0.1:3000")? }] },
+            PoolConfig { name: "api", backends: [BackendConfig { addr: parse_backend_addr("127.0.0.1:3001")? }] },
+            PoolConfig { name: "wild", backends: [BackendConfig { addr: parse_backend_addr("127.0.0.1:3002")? }] },
+        ],
+        routes: [
+            RouteConfig { host: "", path_prefix: "/", pool: "root" },
+            RouteConfig { host: "", path_prefix: "/api", pool: "api", strip_prefix: true },
+            RouteConfig { host: "app.example.com", path_prefix: "/", pool: "api" },
+            RouteConfig { host: "*.example.com", path_prefix: "/", pool: "wild" },
+        ],
+    }
+    let router = Router.from_config(cfg)?
+
+    // Segment boundary: `/api/users?a=1` matches `/api` (pool 1) and strips prefix -> `/users?a=1`
+    assert match router.resolve(b("other.local:8080"), b("/api/users?a=1")) {
+        .Matched { route_idx: _, pool_idx, rewritten_target } => pool_idx == 1u32 && rewritten_target == "/users?a=1"
+        _ => false
+    }
+    // Exact prefix `/api` strips cleanly to `/`
+    assert match router.resolve(b("other.local"), b("/api")) {
+        .Matched { route_idx: _, pool_idx, rewritten_target } => pool_idx == 1u32 && rewritten_target == "/"
+        _ => false
+    }
+    // Segment confusion guard: `/apiv2` MUST NOT match `/api`; falls back to `/` (pool 0)!
+    assert match router.resolve(b("other.local"), b("/apiv2")) {
+        .Matched { route_idx: _, pool_idx, rewritten_target } => pool_idx == 0u32 && rewritten_target == "/apiv2"
+        _ => false
+    }
+    // Exact host beats wildcard
+    assert match router.resolve(b("APP.EXAMPLE.COM:8080"), b("/home")) {
+        .Matched { route_idx: _, pool_idx, rewritten_target: _ } => pool_idx == 1u32
+        _ => false
+    }
+    // Wildcard matches subdomain
+    assert match router.resolve(b("blog.example.com"), b("/post")) {
+        .Matched { route_idx: _, pool_idx, rewritten_target: _ } => pool_idx == 2u32
+        _ => false
+    }
+    // Wildcard does NOT match lookalike suffix or bare apex
+    assert match router.resolve(b("evil-example.com"), b("/")) {
+        .Matched { route_idx: _, pool_idx, rewritten_target: _ } => pool_idx == 0u32
+        _ => false
+    }
+    assert match router.resolve(b("example.com"), b("/")) {
+        .Matched { route_idx: _, pool_idx, rewritten_target: _ } => pool_idx == 0u32
+        _ => false
+    }
+    // RFC 9112 §3.2.4: OPTIONS * matches host's root route while preserving `*`
+    assert match router.resolve(b("other.local"), b("*")) {
+        .Matched { route_idx: _, pool_idx, rewritten_target } => pool_idx == 0u32 && rewritten_target == "*"
+        _ => false
+    }
+    // Path traversal rejected
+    assert router.resolve(b("other.local"), b("/api/../secret")) == .BadTarget
+    assert router.resolve(b("other.local"), b("/api/%2e%2E/secret")) == .BadTarget
+    assert router.resolve(b("other.local"), b("/api/.%2e")) == .BadTarget
+}
+
+test "UpstreamPool smooth weighted round-robin produces Nginx canonical distribution [5,1,1]" {
+    let cfg = PoolConfig {
+        name: "wrr",
+        balance: .RoundRobin,
+        backends: [
+            BackendConfig { addr: parse_backend_addr("127.0.0.1:3001")?, weight: 5u32 },
+            BackendConfig { addr: parse_backend_addr("127.0.0.1:3002")?, weight: 1u32 },
+            BackendConfig { addr: parse_backend_addr("127.0.0.1:3003")?, weight: 1u32 },
+        ],
+    }
+    let pool = UpstreamPool.from_config(cfg)
+    let want: Vec<u32> = [0u32, 0u32, 1u32, 0u32, 2u32, 0u32, 0u32]
+    for i in 0u64..want.len() {
+        let picked = pool.pick(1000u64, .None)
+        assert picked == .Some(want[i])
+        if picked is .Some(idx) {
+            pool.release_ok(idx, 500u64)
+        }
+    }
+}
+
+test "UpstreamPool LeastConn, EWMA, passive ejection, half-open recovery, live drain, and retry policy" {
+    let cfg = PoolConfig {
+        name: "app",
+        balance: .LeastConn,
+        max_failures: 2u32,
+        eject_ms: 5_000u64,
+        retry_idempotent: true,
+        backends: [
+            BackendConfig { addr: parse_backend_addr("127.0.0.1:3001")?, weight: 1u32, max_conns: 2u32 },
+            BackendConfig { addr: parse_backend_addr("127.0.0.1:3002")?, weight: 1u32, max_conns: 2u32 },
+        ],
+    }
+    let pool = UpstreamPool.from_config(cfg)
+
+    // LeastConn spreads active connections evenly
+    let p1 = pool.pick(100u64, .None)
+    let p2 = pool.pick(100u64, .None)
+    assert p1 == .Some(0u32)
+    assert p2 == .Some(1u32)
+
+    // Fail backend 0 twice -> ejected until t = 5100ms
+    pool.release_err(0u32, 100u64)
+    let p3 = pool.pick(100u64, .None)
+    assert p3 == .Some(0u32)
+    pool.release_err(0u32, 100u64)
+    assert pool.healthy_count(100u64) == 1u64
+
+    // While ejected (t = 2000ms), only backend 1 is picked
+    pool.release_ok(1u32, 500u64)
+    assert pool.pick(2000u64, .None) == .Some(1u32)
+    pool.release_ok(1u32, 500u64)
+
+    // At t = 5100ms, backend 0 enters half-open and recovers on release_ok
+    assert pool.healthy_count(5100u64) == 2u64
+    let probe = pool.pick(5100u64, .None)
+    assert probe == .Some(0u32)
+    pool.release_ok(0u32, 200u64)
+    assert match pool.stats(0u32, 5200u64) {
+        .Some(st) => !st.ejected && st.consecutive_failures == 0u32 && st.ewma_us == 200u64
+        .None => false
+    }
+
+    // Live Perlbal drain stops routing to backend 0
+    assert pool.set_draining(0u32, true)
+    assert pool.pick(5300u64, .None) == .Some(1u32)
+    pool.release_ok(1u32, 500u64)
+
+    // RFC 9110 §9.2.2 retry rules
+    assert pool.should_retry(.Get, .StaleConnection, 1u32, 2u32)
+    assert pool.should_retry(.Put, .ConnectTimeout, 1u32, 2u32)
+    assert !pool.should_retry(.Post, .StaleConnection, 1u32, 2u32)
+    assert pool.should_retry(.Post, .ConnectFailed, 1u32, 2u32)
+    assert !pool.should_retry(.Get, .ResetMidBody, 1u32, 2u32)
+    assert !pool.should_retry(.Get, .BadResponse, 1u32, 2u32)
+    assert !pool.should_retry(.Get, .StaleConnection, 2u32, 2u32)
+}
+
+test "UpstreamPool EWMA prefers consistently faster backend" {
+    let cfg = PoolConfig {
+        name: "ewma",
+        balance: .Ewma,
+        backends: [
+            BackendConfig { addr: parse_backend_addr("127.0.0.1:3001")? },
+            BackendConfig { addr: parse_backend_addr("127.0.0.1:3002")? },
+        ],
+    }
+    let pool = UpstreamPool.from_config(cfg)
+    // Seed backend 0 slow (50ms), backend 1 fast (2ms)
+    let _ = pool.pick(0u64, .None)
+    pool.release_ok(0u32, 50_000u64)
+    let _ = pool.pick(0u64, .Some(0u32))
+    pool.release_ok(1u32, 2_000u64)
+
+    assert pool.pick(10u64, .None) == .Some(1u32)
+}

@@ -1,0 +1,389 @@
+/// Strict HAProxy PROXY protocol v1 (ASCII) and v2 (binary) parser.
+///
+/// Pure sans-I/O (`caps: []`, zero `unsafe`). Zero runtime traps on arbitrary bytes.
+/// Test vectors informed by `pires/go-proxyproto` (MIT) and the HAProxy PROXY protocol spec.
+///
+/// Security note (ADR-0002 / ADR-0006): Callers MUST only invoke this parser on connections
+/// accepted from peers matching `PeerPolicy.is_trusted_proxy(peer_ip)`.
+namespace proxy
+
+/// Maximum legal byte length of a PROXY protocol v1 line (including `\r\n`).
+pub const PROXY_V1_MAX_LEN: u64 = 107u64
+
+/// Fixed 16-byte binary header length of PROXY protocol v2 (12B sig + 4B header).
+pub const PROXY_V2_HEADER_LEN: u64 = 16u64
+
+/// Default cap on PROXY protocol v2 payload (address + TLVs) to prevent memory DoS.
+pub const PROXY_V2_MAX_PAYLOAD: u64 = 4096u64
+
+/// PROXY protocol major version detected on the wire.
+@derive(Eq, Show, Copy)
+pub enum HaproxyVersion {
+    V1
+    V2
+}
+
+/// PROXY protocol command: `.Local` keeps the transport peer, `.Proxy` carries real client src/dst.
+@derive(Eq, Show, Copy)
+pub enum HaproxyCommand {
+    Local
+    Proxy
+}
+
+/// Parsed PROXY protocol v1/v2 preamble.
+@derive(Eq, Show)
+pub struct HaproxyHeader {
+    pub version: HaproxyVersion
+    pub command: HaproxyCommand
+    pub src: Option<std.sys.SocketAddr>
+    pub dst: Option<std.sys.SocketAddr>
+    pub consumed: u64
+}
+
+/// Rejection reasons for malformed PROXY protocol preambles.
+@derive(Eq, Show, Copy)
+pub enum HaproxyError {
+    BadSignature
+    InvalidV1Format
+    InvalidV1Address
+    InvalidV1Port
+    InvalidV2Version
+    InvalidV2Command
+    InvalidV2Family
+    V2PayloadTooLarge
+    V2TruncatedAddress
+}
+
+/// Result of attempting to parse a PROXY protocol v1 or v2 header from a buffer prefix.
+@derive(Eq, Show)
+pub enum HaproxyParse {
+    Complete { header: HaproxyHeader }
+    Incomplete
+    Error { err: HaproxyError }
+}
+
+/// Returns the expected byte at index `i` (`0..12`) of the PROXY v2 signature `\r\n\r\n\0\r\nQUIT\n`.
+priv fn v2_sig_byte(i: u64) -> u8 {
+    match i {
+        0 => 0x0Du8
+        1 => 0x0Au8
+        2 => 0x0Du8
+        3 => 0x0Au8
+        4 => 0x00u8
+        5 => 0x0Du8
+        6 => 0x0Au8
+        7 => 0x51u8 // 'Q'
+        8 => 0x55u8 // 'U'
+        9 => 0x49u8 // 'I'
+        10 => 0x54u8 // 'T'
+        _ => 0x0Au8
+    }
+}
+
+/// Returns the expected byte at index `i` (`0..6`) of the PROXY v1 prefix `"PROXY "`.
+priv fn v1_sig_byte(i: u64) -> u8 {
+    match i {
+        0 => 'P'
+        1 => 'R'
+        2 => 'O'
+        3 => 'X'
+        4 => 'Y'
+        _ => ' '
+    }
+}
+
+/// Parses a big-endian `u16` at `buf[at..at+2]`.
+priv fn read_be_u16(buf: [u8], at: u64) -> u16 {
+    (buf[at].to_u16() << 8u16) | buf[at + 1].to_u16()
+}
+
+/// Parses a strict PROXY v1 TCP port (`0..=65535`, no leading zeros except `"0"`).
+priv fn parse_v1_port(b: [u8]) -> Option<u16> {
+    if b.is_empty() || b.len() > 5 {
+        return .None
+    }
+    if b.len() > 1 && b[0] == '0' {
+        return .None
+    }
+    match h1.parse_u64_decimal_strict(b) {
+        .Some(v) if v <= 65535u64 => .Some(v.to_u16())
+        _ => .None
+    }
+}
+
+/// Finds next space index starting at `from` within `end`.
+priv fn next_space(buf: [u8], from: u64, end: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= end || buf[i] == ' ' { break i }
+        continue(i + 1)
+    }
+}
+
+/// Parses HAProxy PROXY protocol v1 ASCII header.
+priv fn parse_v1(buf: [u8]) -> HaproxyParse {
+    let n = buf.len()
+    let cap = if n < PROXY_V1_MAX_LEN { n } else { PROXY_V1_MAX_LEN }
+    // Scan for exact `\r\n` within 107 bytes; reject bare `\r` or `\n`.
+    let crlf_pos = loop (i: u64 = 6) {
+        if i >= cap {
+            if n >= PROXY_V1_MAX_LEN {
+                return .Error { err: .InvalidV1Format }
+            }
+            return .Incomplete
+        }
+        if buf[i] == '\n' {
+            return .Error { err: .InvalidV1Format }
+        }
+        if buf[i] == '\r' {
+            if i + 1 >= n {
+                if i + 1 >= PROXY_V1_MAX_LEN {
+                    return .Error { err: .InvalidV1Format }
+                }
+                return .Incomplete
+            }
+            if i + 1 >= PROXY_V1_MAX_LEN || buf[i + 1] != '\n' {
+                return .Error { err: .InvalidV1Format }
+            }
+            break i
+        }
+        continue(i + 1)
+    }
+
+    let consumed = crlf_pos + 2
+    let p_end = next_space(buf, 6, crlf_pos)
+    let proto = buf[6..p_end]
+
+    // `PROXY UNKNOWN[ ...]\r\n`
+    if h1.eq_ignore_ascii_case_str(proto, "UNKNOWN") && proto.len() == 7 && proto[0] == 'U' {
+        return .Complete {
+            header: HaproxyHeader {
+                version: .V1,
+                command: .Local,
+                src: .None,
+                dst: .None,
+                consumed,
+            }
+        }
+    }
+
+    let is_v4 = proto.len() == 4 && proto[0] == 'T' && proto[1] == 'C' && proto[2] == 'P' && proto[3] == '4'
+    let is_v6 = proto.len() == 4 && proto[0] == 'T' && proto[1] == 'C' && proto[2] == 'P' && proto[3] == '6'
+    if !is_v4 && !is_v6 {
+        return .Error { err: .InvalidV1Format }
+    }
+    if p_end >= crlf_pos {
+        return .Error { err: .InvalidV1Format }
+    }
+
+    let src_ip_start = p_end + 1
+    let src_ip_end = next_space(buf, src_ip_start, crlf_pos)
+    if src_ip_end <= src_ip_start || src_ip_end >= crlf_pos {
+        return .Error { err: .InvalidV1Format }
+    }
+
+    let dst_ip_start = src_ip_end + 1
+    let dst_ip_end = next_space(buf, dst_ip_start, crlf_pos)
+    if dst_ip_end <= dst_ip_start || dst_ip_end >= crlf_pos {
+        return .Error { err: .InvalidV1Format }
+    }
+
+    let src_port_start = dst_ip_end + 1
+    let src_port_end = next_space(buf, src_port_start, crlf_pos)
+    if src_port_end <= src_port_start || src_port_end >= crlf_pos {
+        return .Error { err: .InvalidV1Format }
+    }
+
+    let dst_port_start = src_port_end + 1
+    // Reject extra trailing spaces after dst_port.
+    if dst_port_start >= crlf_pos || next_space(buf, dst_port_start, crlf_pos) < crlf_pos {
+        return .Error { err: .InvalidV1Format }
+    }
+
+    let src_port = match parse_v1_port(buf[src_port_start..src_port_end]) {
+        .Some(p) => p
+        .None => return .Error { err: .InvalidV1Port }
+    }
+    let dst_port = match parse_v1_port(buf[dst_port_start..crlf_pos]) {
+        .Some(p) => p
+        .None => return .Error { err: .InvalidV1Port }
+    }
+
+    if is_v4 {
+        let src_ip = try { std.sys.Ipv4Addr.parse_bytes(buf[src_ip_start..src_ip_end])? } catch {
+            std.Malformed { .. } => return .Error { err: .InvalidV1Address },
+        }
+        let dst_ip = try { std.sys.Ipv4Addr.parse_bytes(buf[dst_ip_start..dst_ip_end])? } catch {
+            std.Malformed { .. } => return .Error { err: .InvalidV1Address },
+        }
+        .Complete {
+            header: HaproxyHeader {
+                version: .V1,
+                command: .Proxy,
+                src: .Some(std.sys.SocketAddr.v4(src_ip, src_port)),
+                dst: .Some(std.sys.SocketAddr.v4(dst_ip, dst_port)),
+                consumed,
+            }
+        }
+    } else {
+        let src_ip = try { std.sys.Ipv6Addr.parse_bytes(buf[src_ip_start..src_ip_end])? } catch {
+            std.Malformed { .. } => return .Error { err: .InvalidV1Address },
+        }
+        let dst_ip = try { std.sys.Ipv6Addr.parse_bytes(buf[dst_ip_start..dst_ip_end])? } catch {
+            std.Malformed { .. } => return .Error { err: .InvalidV1Address },
+        }
+        .Complete {
+            header: HaproxyHeader {
+                version: .V1,
+                command: .Proxy,
+                src: .Some(std.sys.SocketAddr.v6(src_ip, src_port)),
+                dst: .Some(std.sys.SocketAddr.v6(dst_ip, dst_port)),
+                consumed,
+            }
+        }
+    }
+}
+
+/// Parses HAProxy PROXY protocol v2 binary header.
+priv fn parse_v2(buf: [u8], max_payload: u64) -> HaproxyParse {
+    let n = buf.len()
+    if n < PROXY_V2_HEADER_LEN {
+        return .Incomplete
+    }
+    let ver_cmd = buf[12]
+    let ver = (ver_cmd >> 4u8) & 0x0Fu8
+    let cmd_bits = ver_cmd & 0x0Fu8
+    if ver != 2u8 {
+        return .Error { err: .InvalidV2Version }
+    }
+    let command: HaproxyCommand = if cmd_bits == 0u8 {
+        .Local
+    } else if cmd_bits == 1u8 {
+        .Proxy
+    } else {
+        return .Error { err: .InvalidV2Command }
+    }
+
+    let fam_proto = buf[13]
+    let payload_len = read_be_u16(buf, 14).to_u64()
+    if payload_len > max_payload {
+        return .Error { err: .V2PayloadTooLarge }
+    }
+    let total = PROXY_V2_HEADER_LEN + payload_len
+    if n < total {
+        return .Incomplete
+    }
+
+    // LOCAL command ignores address block (any TLV payload is skipped cleanly).
+    if command == .Local {
+        return .Complete {
+            header: HaproxyHeader {
+                version: .V2,
+                command: .Local,
+                src: .None,
+                dst: .None,
+                consumed: total,
+            }
+        }
+    }
+
+    let family = (fam_proto >> 4u8) & 0x0Fu8
+    let proto = fam_proto & 0x0Fu8
+    if family == 0u8 && proto == 0u8 {
+        // AF_UNSPEC + UNSPEC
+        return .Complete {
+            header: HaproxyHeader {
+                version: .V2,
+                command: .Proxy,
+                src: .None,
+                dst: .None,
+                consumed: total,
+            }
+        }
+    }
+    if proto != 1u8 && proto != 2u8 {
+        // Only STREAM (1) or DGRAM (2)
+        return .Error { err: .InvalidV2Family }
+    }
+    if family == 1u8 {
+        // AF_INET: 4B src + 4B dst + 2B src_port + 2B dst_port = 12B (+ optional TLVs)
+        if payload_len < 12u64 {
+            return .Error { err: .V2TruncatedAddress }
+        }
+        let src_ip = std.sys.Ipv4Addr.from_octets([buf[16], buf[17], buf[18], buf[19]])
+        let dst_ip = std.sys.Ipv4Addr.from_octets([buf[20], buf[21], buf[22], buf[23]])
+        let src_port = read_be_u16(buf, 24)
+        let dst_port = read_be_u16(buf, 26)
+        .Complete {
+            header: HaproxyHeader {
+                version: .V2,
+                command: .Proxy,
+                src: .Some(std.sys.SocketAddr.v4(src_ip, src_port)),
+                dst: .Some(std.sys.SocketAddr.v4(dst_ip, dst_port)),
+                consumed: total,
+            }
+        }
+    } else if family == 2u8 {
+        // AF_INET6: 16B src + 16B dst + 2B src_port + 2B dst_port = 36B (+ optional TLVs)
+        if payload_len < 36u64 {
+            return .Error { err: .V2TruncatedAddress }
+        }
+        let src_ip = std.sys.Ipv6Addr.from_octets([
+            buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+        ])
+        let dst_ip = std.sys.Ipv6Addr.from_octets([
+            buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39],
+            buf[40], buf[41], buf[42], buf[43], buf[44], buf[45], buf[46], buf[47],
+        ])
+        let src_port = read_be_u16(buf, 48)
+        let dst_port = read_be_u16(buf, 50)
+        .Complete {
+            header: HaproxyHeader {
+                version: .V2,
+                command: .Proxy,
+                src: .Some(std.sys.SocketAddr.v6(src_ip, src_port)),
+                dst: .Some(std.sys.SocketAddr.v6(dst_ip, dst_port)),
+                consumed: total,
+            }
+        }
+    } else {
+        .Error { err: .InvalidV2Family }
+    }
+}
+
+/// Auto-detects and parses a HAProxy PROXY protocol v1 or v2 header from `buf`.
+pub fn parse_proxy_protocol(buf: [u8], max_v2_payload: u64 = PROXY_V2_MAX_PAYLOAD) -> HaproxyParse {
+    let n = buf.len()
+    if n == 0 {
+        return .Incomplete
+    }
+    // Check v2 signature prefix first (`\r\n\r\n\0\r\nQUIT\n`).
+    let v2_prefix_len = if n < 12u64 { n } else { 12u64 }
+    let matches_v2 = loop (i: u64 = 0) {
+        if i >= v2_prefix_len { break true }
+        if buf[i] != v2_sig_byte(i) { break false }
+        continue(i + 1)
+    }
+    if matches_v2 {
+        if n < 12u64 {
+            return .Incomplete
+        }
+        return parse_v2(buf, max_v2_payload)
+    }
+
+    // Check v1 signature prefix (`"PROXY "`).
+    let v1_prefix_len = if n < 6u64 { n } else { 6u64 }
+    let matches_v1 = loop (i: u64 = 0) {
+        if i >= v1_prefix_len { break true }
+        if buf[i] != v1_sig_byte(i) { break false }
+        continue(i + 1)
+    }
+    if matches_v1 {
+        if n < 6u64 {
+            return .Incomplete
+        }
+        return parse_v1(buf)
+    }
+
+    .Error { err: .BadSignature }
+}

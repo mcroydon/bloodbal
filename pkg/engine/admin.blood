@@ -1,0 +1,317 @@
+/// Perlbal-style live admin control plane and Prometheus `/metrics` exporter.
+///
+/// Runs lock-free inside `Engine`'s single `std.sys.Poll` event loop on a dedicated
+/// loopback TCP or `0o600` Unix domain socket (never exposed on `0.0.0.0`).
+///
+/// Endpoints:
+/// - `GET  /status`                           — JSON engine counters & active connection count
+/// - `GET  /pools`                            — JSON per-pool and per-backend live state
+/// - `GET  /metrics`                          — Prometheus text exposition (`0.0.4`)
+/// - `POST /pools/<name>/<idx>/drain`         — Drain backend `<idx>` without dropping in-flight work
+/// - `POST /pools/<name>/<idx>/undrain`       — Re-enable backend `<idx>` for traffic
+/// - `POST /pools/<name>/<idx>/weight/<w>`    — Live-adjust backend `<idx>` weight (`w >= 1`)
+namespace engine
+
+priv fn write_admin_response(mut out: std.bytes.Bytes, status: u16, content_type: str, body: [u8]) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(h1.reason_phrase(status))
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b >= 0x20u8 && b <= 0x7Eu8 {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn backend_addr_text(addr: proxy.BackendAddr) -> str {
+    match addr {
+        .Tcp { addr: sa } => sa.text()
+        .Unix { path } => "unix:$path"
+    }
+}
+
+priv fn render_status_json(eng: Engine) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("{\"version\":\"")
+    b.push_str(VERSION)
+    b.push_str("\",\"engine\":\"bloodbal-poll-h1\",\"active_conns\":")
+    b.push_u64(eng.active_conns.to_u64())
+    b.push_str(",\"connections_accepted\":")
+    b.push_u64(eng.stats.connections_accepted)
+    b.push_str(",\"connections_denied\":")
+    b.push_u64(eng.stats.connections_denied)
+    b.push_str(",\"requests_completed\":")
+    b.push_u64(eng.stats.requests_completed)
+    b.push_str(",\"requests_failed\":")
+    b.push_u64(eng.stats.requests_failed)
+    b.push_str(",\"reproxy_files_served\":")
+    b.push_u64(eng.stats.reproxy_files_served)
+    b.push_str(",\"reproxy_urls_served\":")
+    b.push_u64(eng.stats.reproxy_urls_served)
+    b.push_str(",\"upgrades_tunneled\":")
+    b.push_u64(eng.stats.upgrades_tunneled)
+    b.push_str(",\"upstream_retries\":")
+    b.push_u64(eng.stats.upstream_retries)
+    b.push_str(",\"pool_hits\":")
+    b.push_u64(eng.idle_pool.hits)
+    b.push_str(",\"pool_misses\":")
+    b.push_u64(eng.idle_pool.misses)
+    b.push_str(",\"idle_pooled\":")
+    b.push_u64(eng.idle_pool.len())
+    b.push_str(",\"reloads_succeeded\":")
+    b.push_u64(eng.stats.reloads_succeeded)
+    b.push_str(",\"reloads_failed\":")
+    b.push_u64(eng.stats.reloads_failed)
+    b.push_str("}\n")
+    b
+}
+
+priv fn render_pools_json(eng: Engine, now: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("{\"pools\":[")
+    for pi in 0u64..eng.pools.len() {
+        if pi > 0u64 { b.push_byte(',') }
+        let po = eng.pools.get_view(pi)
+        let .Some(pool) = po else { continue }
+        b.push_str("{\"name\":")
+        push_json_escaped(mut b, pool.name)
+        b.push_str(",\"healthy\":")
+        b.push_u64(pool.healthy_count(now))
+        b.push_str(",\"backends\":[")
+        for bi in 0u64..pool.backends.len() {
+            if bi > 0u64 { b.push_byte(',') }
+            let bo = pool.backends.get_view(bi)
+            let .Some(be) = bo else { continue }
+            let ejected = be.ejected_until_ms > 0u64 && now < be.ejected_until_ms
+            b.push_str("{\"index\":")
+            b.push_u64(bi)
+            b.push_str(",\"addr\":")
+            push_json_escaped(mut b, backend_addr_text(be.addr))
+            b.push_str(",\"weight\":")
+            b.push_u64(be.weight.to_u64())
+            b.push_str(",\"active_conns\":")
+            b.push_u64(be.active_conns.to_u64())
+            b.push_str(",\"consecutive_failures\":")
+            b.push_u64(be.consecutive_failures.to_u64())
+            b.push_str(",\"ejected\":")
+            b.push_str(if ejected { "true" } else { "false" })
+            b.push_str(",\"draining\":")
+            b.push_str(if be.draining { "true" } else { "false" })
+            b.push_str(",\"ewma_us\":")
+            b.push_u64(be.ewma_us)
+            b.push_str(",\"total_requests\":")
+            b.push_u64(be.total_requests)
+            b.push_str(",\"total_errors\":")
+            b.push_u64(be.total_errors)
+            b.push_byte('}')
+        }
+        b.push_str("]}")
+    }
+    b.push_str("]}\n")
+    b
+}
+
+priv fn push_prom_counter(mut out: std.bytes.Bytes, name: str, help: str, val: u64) {
+    out.push_str("# HELP ")
+    out.push_str(name)
+    out.push_byte(' ')
+    out.push_str(help)
+    out.push_str("\n# TYPE ")
+    out.push_str(name)
+    out.push_str(" counter\n")
+    out.push_str(name)
+    out.push_byte(' ')
+    out.push_u64(val)
+    out.push_byte('\n')
+}
+
+priv fn push_prom_gauge(mut out: std.bytes.Bytes, name: str, help: str, val: u64) {
+    out.push_str("# HELP ")
+    out.push_str(name)
+    out.push_byte(' ')
+    out.push_str(help)
+    out.push_str("\n# TYPE ")
+    out.push_str(name)
+    out.push_str(" gauge\n")
+    out.push_str(name)
+    out.push_byte(' ')
+    out.push_u64(val)
+    out.push_byte('\n')
+}
+
+/// Renders Prometheus text exposition metrics (`0.0.4`) for the engine and all upstream backends.
+pub fn render_prometheus_metrics(eng: Engine, now: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    push_prom_gauge(mut out, "bloodbal_connections_active", "Active downstream client connections", eng.active_conns.to_u64())
+    push_prom_counter(mut out, "bloodbal_connections_accepted_total", "Total accepted client connections", eng.stats.connections_accepted)
+    push_prom_counter(mut out, "bloodbal_connections_denied_total", "Total denied client connections", eng.stats.connections_denied)
+    push_prom_counter(mut out, "bloodbal_requests_completed_total", "Total completed HTTP requests", eng.stats.requests_completed)
+    push_prom_counter(mut out, "bloodbal_requests_failed_total", "Total failed HTTP requests", eng.stats.requests_failed)
+    push_prom_counter(mut out, "bloodbal_reproxy_files_total", "Total X-Reproxy-File sendfile responses", eng.stats.reproxy_files_served)
+    push_prom_counter(mut out, "bloodbal_reproxy_urls_total", "Total X-Reproxy-URL internal fetches", eng.stats.reproxy_urls_served)
+    push_prom_counter(mut out, "bloodbal_upgrades_total", "Total 101 Switching Protocols tunnels", eng.stats.upgrades_tunneled)
+    push_prom_counter(mut out, "bloodbal_upstream_retries_total", "Total upstream retries", eng.stats.upstream_retries)
+    push_prom_counter(mut out, "bloodbal_pool_hits_total", "Total idle upstream keep-alive reuses", eng.idle_pool.hits)
+    push_prom_counter(mut out, "bloodbal_pool_misses_total", "Total upstream fresh dials", eng.idle_pool.misses)
+    push_prom_gauge(mut out, "bloodbal_pool_idle_connections", "Current idle upstream sockets in pool", eng.idle_pool.len())
+    push_prom_counter(mut out, "bloodbal_config_reloads_succeeded_total", "Total successful SIGHUP configuration reloads", eng.stats.reloads_succeeded)
+    push_prom_counter(mut out, "bloodbal_config_reloads_failed_total", "Total failed SIGHUP configuration reloads", eng.stats.reloads_failed)
+
+    out.push_str("# HELP bloodbal_backend_active_conns Active connections per backend\n# TYPE bloodbal_backend_active_conns gauge\n")
+    for pi in 0u64..eng.pools.len() {
+        let po = eng.pools.get_view(pi)
+        let .Some(pool) = po else { continue }
+        for bi in 0u64..pool.backends.len() {
+            let bo = pool.backends.get_view(bi)
+            let .Some(be) = bo else { continue }
+            let addr_txt = backend_addr_text(be.addr)
+            out.push_str("bloodbal_backend_active_conns{pool=")
+            push_json_escaped(mut out, pool.name)
+            out.push_str(",backend=")
+            push_json_escaped(mut out, addr_txt)
+            out.push_str("} ")
+            out.push_u64(be.active_conns.to_u64())
+            out.push_byte('\n')
+        }
+    }
+
+    out.push_str("# HELP bloodbal_backend_draining Whether backend is draining (1=draining, 0=active)\n# TYPE bloodbal_backend_draining gauge\n")
+    for pi in 0u64..eng.pools.len() {
+        let po = eng.pools.get_view(pi)
+        let .Some(pool) = po else { continue }
+        for bi in 0u64..pool.backends.len() {
+            let bo = pool.backends.get_view(bi)
+            let .Some(be) = bo else { continue }
+            let addr_txt = backend_addr_text(be.addr)
+            out.push_str("bloodbal_backend_draining{pool=")
+            push_json_escaped(mut out, pool.name)
+            out.push_str(",backend=")
+            push_json_escaped(mut out, addr_txt)
+            out.push_str("} ")
+            out.push_u64(if be.draining { 1u64 } else { 0u64 })
+            out.push_byte('\n')
+        }
+    }
+
+    out.push_str("# HELP bloodbal_backend_ejected Whether backend is passively ejected (1=ejected, 0=healthy)\n# TYPE bloodbal_backend_ejected gauge\n")
+    for pi in 0u64..eng.pools.len() {
+        let po = eng.pools.get_view(pi)
+        let .Some(pool) = po else { continue }
+        for bi in 0u64..pool.backends.len() {
+            let bo = pool.backends.get_view(bi)
+            let .Some(be) = bo else { continue }
+            let ejected = be.ejected_until_ms > 0u64 && now < be.ejected_until_ms
+            let addr_txt = backend_addr_text(be.addr)
+            out.push_str("bloodbal_backend_ejected{pool=")
+            push_json_escaped(mut out, pool.name)
+            out.push_str(",backend=")
+            push_json_escaped(mut out, addr_txt)
+            out.push_str("} ")
+            out.push_u64(if ejected { 1u64 } else { 0u64 })
+            out.push_byte('\n')
+        }
+    }
+    out
+}
+
+/// Finds pool index by exact `name`.
+priv fn find_pool_by_name(eng: Engine, name: str) -> Option<u64> {
+    for i in 0u64..eng.pools.len() {
+        let po = eng.pools.get_view(i)
+        if po is .Some(p) {
+            if p.name == name {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Dispatches one parsed HTTP/1.1 admin request against `eng`, writing the full HTTP response into `out`.
+pub fn handle_admin_request(
+    mut eng: Engine,
+    method: h1.Method,
+    target: str,
+    now: u64,
+    mut out: std.bytes.Bytes,
+) {
+    // Strip optional query string.
+    let path = match try target.split_once("?") {
+        .Ok(pair) => pair.before
+        .Err(_) => target.clone()
+    }
+
+    if method == .Get && path == "/status" {
+        let body = render_status_json(eng)
+        write_admin_response(mut out, 200u16, "application/json", body.view_of())
+        return
+    }
+    if method == .Get && path == "/pools" {
+        let body = render_pools_json(eng, now)
+        write_admin_response(mut out, 200u16, "application/json", body.view_of())
+        return
+    }
+    if method == .Get && path == "/metrics" {
+        let body = render_prometheus_metrics(eng, now)
+        write_admin_response(mut out, 200u16, "text/plain; version=0.0.4; charset=utf-8", body.view_of())
+        return
+    }
+
+    // POST /pools/<name>/<idx>/drain | undrain | weight/<w>
+    if method == .Post && path.starts_with("/pools/") {
+        let parts = path.split("/")
+        // parts: ["", "pools", "<name>", "<idx>", "<action>", ...optional "<val>"]
+        if parts.len() >= 5u64 {
+            let pool_name = parts[2].clone()
+            let idx_val = h1.parse_u64_decimal_strict(std.bytes.of_str(parts[3]))
+            let action = parts[4].clone()
+            let pool_opt = find_pool_by_name(eng, pool_name)
+            if pool_opt is .Some(pi) && idx_val is .Some(bi_u64) {
+                if bi_u64 <= std.u32.MAX_U64 {
+                    let bi = bi_u64.to_u32()
+                    if action == "drain" && parts.len() == 5u64 {
+                        if eng.pools[pi].set_draining(bi, true) {
+                            write_admin_response(mut out, 200u16, "application/json", std.bytes.of_str("{\"ok\":true,\"draining\":true}\n"))
+                            return
+                        }
+                    } else if action == "undrain" && parts.len() == 5u64 {
+                        if eng.pools[pi].set_draining(bi, false) {
+                            write_admin_response(mut out, 200u16, "application/json", std.bytes.of_str("{\"ok\":true,\"draining\":false}\n"))
+                            return
+                        }
+                    } else if action == "weight" && parts.len() == 6u64 {
+                        if h1.parse_u64_decimal_strict(std.bytes.of_str(parts[5])) is .Some(w64) {
+                            if w64 >= 1u64 && w64 <= std.u32.MAX_U64 {
+                                if eng.pools[pi].set_weight(bi, w64.to_u32()) {
+                                    write_admin_response(mut out, 200u16, "application/json", std.bytes.of_str("{\"ok\":true,\"weight\":${w64}}\n"))
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            write_admin_response(mut out, 400u16, "application/json", std.bytes.of_str("{\"error\":\"invalid pool, backend index, or action\"}\n"))
+            return
+        }
+    }
+
+    write_admin_response(mut out, 404u16, "application/json", std.bytes.of_str("{\"error\":\"not found\"}\n"))
+}

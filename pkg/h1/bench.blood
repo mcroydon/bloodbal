@@ -1,0 +1,62 @@
+/// Native microbenchmarks for `pkg/h1` HTTP/1.1 parsing and chunk decoding (`blood bench`).
+namespace h1
+
+/// Benchmarks parsing a realistic 8-header HTTP/1.1 GET request head.
+pub fn bench_parse_request_head(mut b: std.perf.Bencher) -> u64 {
+    let raw = std.bytes.of_str(
+        "GET /api/v1/items?limit=50&offset=100 HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: bloodbal-bench/1.0\r\nAccept: application/json\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\nX-Request-Id: 9f86d081884c7d659a2feaa0c55ad015\r\nX-Custom-Header: value-1234567890\r\nCache-Control: no-cache\r\n\r\n"
+    )
+    let lim = Limits.default()
+    let acc: u64 = 0u64
+    while b.step() {
+        match parse_request_head(raw, lim) {
+            .Complete { head } => acc = acc.wrapping_add(head.head_len)
+            _ => ()
+        }
+    }
+    acc
+}
+
+/// Benchmarks parsing a realistic HTTP/1.1 200 OK response head with Content-Length.
+pub fn bench_parse_response_head(mut b: std.perf.Bencher) -> u64 {
+    let raw = std.bytes.of_str(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 1024\r\nDate: Fri, 25 Dec 2026 12:00:00 GMT\r\nServer: upstream/1.0\r\nConnection: keep-alive\r\nX-Trace-Id: abcdef0123456789\r\n\r\n"
+    )
+    let lim = Limits.default()
+    let acc: u64 = 0u64
+    while b.step() {
+        match parse_response_head(raw, .Get, lim) {
+            .Complete { head } => acc = acc.wrapping_add(head.head_len)
+            _ => ()
+        }
+    }
+    acc
+}
+
+/// Benchmarks decoding a multi-chunk RFC 9112 §7.1 body stream.
+pub fn bench_chunk_decode(mut b: std.perf.Bencher) -> u64 {
+    let wire = std.bytes.of_str(
+        "20\r\n0123456789abcdef0123456789abcdef\r\n20\r\nfedcba9876543210fedcba9876543210\r\n0\r\n\r\n"
+    )
+    let lim = Limits.default()
+    let acc: u64 = 0u64
+    while b.step() {
+        let dec = ChunkDecoder.new(lim)
+        let pos: u64 = 0u64
+        loop {
+            match dec.decode(wire[pos..wire.len()]) {
+                .Data { span, consumed } => {
+                    acc = acc.wrapping_add(span.len())
+                    pos = pos + consumed
+                }
+                .Progress { consumed } => pos = pos + consumed
+                .Done { consumed } => {
+                    acc = acc.wrapping_add(consumed)
+                    break
+                }
+                _ => break
+            }
+        }
+    }
+    acc
+}

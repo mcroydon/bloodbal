@@ -1,0 +1,350 @@
+/// Perlbal-style Internal Reproxy (`X-Reproxy-URL` & `X-Reproxy-File` / `X-Accel-Redirect`)
+/// security evaluator and RFC 9110 §14.1.2 `Range` parser (ADR-0007).
+///
+/// Pure sans-I/O (`caps: []`, zero `unsafe`). Enforces strict SSRF allowlists, hop caps,
+/// named mount-root containment, and zero-trap range arithmetic.
+namespace proxy
+
+/// Reason an internal reproxy directive from an upstream was refused (ADR-0007).
+@derive(Eq, Show, Copy)
+pub enum ReproxyDenyReason {
+    /// The originating upstream pool does not have `allow_reproxy = true`.
+    UpstreamNotAllowed
+    /// Reproxy redirect chain reached `reproxy.max_hops`.
+    MaxHopsExceeded
+    /// `X-Reproxy-URL` could not be parsed or carried userinfo / non-`http` scheme.
+    InvalidUrl
+    /// `X-Reproxy-URL` target host or IP is not explicitly allowlisted (SSRF defense).
+    TargetNotAllowed
+    /// `X-Reproxy-File` / `X-Accel-Redirect` contained traversal (`..`), backslash, NUL, or invalid syntax.
+    PathTraversal
+    /// `X-Reproxy-File` / `X-Accel-Redirect` did not match any configured named mount prefix.
+    MountNotFound
+}
+
+/// Evaluated reproxy action for an upstream response head.
+@derive(Eq, Show)
+pub enum ReproxyDecision {
+    /// Normal response — forward directly to client (after stripping any reproxy headers).
+    None
+    /// Internally fetch and stream `http://host:port<path_and_query>` from an allowlisted target.
+    Url { host: str, port: u16, path_and_query: str }
+    /// Internally `sendfile` `full_path` inside named mount `mount_root`.
+    File { mount_root: str, relative_path: str, full_path: str }
+    /// Directive was present but rejected by security policy (return 502 Bad Gateway, never leak details).
+    Denied { reason: ReproxyDenyReason }
+}
+
+/// Compiled reproxy security policy (ADR-0007).
+pub struct ReproxyPolicy {
+    pub max_hops: u32
+    priv allowed_hosts: Vec<str>
+    priv allowed_cidrs: trie.IpTable<bool>
+    priv mounts: Vec<ReproxyMountConfig>
+}
+
+/// Compiles `ReproxyPolicy` from validated `ReproxyConfig`.
+pub fn ReproxyPolicy.from_config(config: ReproxyConfig) -> ReproxyPolicy fails { ConfigError } {
+    let hosts: Vec<str> = []
+    for i in 0u64..config.allowed_hosts.len() {
+        let ho = config.allowed_hosts.get_view(i)
+        if ho is .Some(h) {
+            let b = std.bytes.of_str(h)
+            let norm = std.bytes.Bytes.with_capacity(b.len())
+            for k in 0u64..b.len() {
+                norm.push_byte(h1.ascii_lower(b[k]))
+            }
+            hosts.push(norm.to_str() ?? "")
+        }
+    }
+
+    let cidrs: trie.IpTable<bool> = trie.IpTable.new()
+    for i in 0u64..config.allowed_cidrs.len() {
+        let co = config.allowed_cidrs.get_view(i)
+        if co is .Some(c) {
+            let net = try { trie.IpNet.parse(c)? } catch {
+                _ => fail ConfigError.new("invalid reproxy.allowed_cidrs entry: $c"),
+            }
+            cidrs.insert(net, true)
+        }
+    }
+
+    let mounts: Vec<ReproxyMountConfig> = []
+    for i in 0u64..config.mounts.len() {
+        let mo = config.mounts.get_view(i)
+        if mo is .Some(m) {
+            mounts.push(ReproxyMountConfig {
+                prefix: m.prefix.clone(),
+                root_dir: m.root_dir.clone(),
+            })
+        }
+    }
+
+    ReproxyPolicy {
+        max_hops: config.max_hops,
+        allowed_hosts: move hosts,
+        allowed_cidrs: move cidrs,
+        mounts: move mounts,
+    }
+}
+
+/// Checks if lowercase `host` or `host:port` is explicitly allowlisted in `policy.allowed_hosts`.
+priv fn is_host_allowlisted(policy: ReproxyPolicy, host_lower: str, port: u16) -> bool {
+    let with_port = "$host_lower:$port"
+    for i in 0u64..policy.allowed_hosts.len() {
+        let ho = policy.allowed_hosts.get_view(i)
+        if ho is .Some(entry) {
+            if entry == host_lower || entry == with_port {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates an `X-Reproxy-URL` directive strictly against `policy` (SSRF defense).
+priv fn eval_reproxy_url(policy: ReproxyPolicy, raw_url: [u8]) -> ReproxyDecision {
+    let url_str = try { std.bytes.to_str(raw_url)? } catch {
+        std.Malformed { .. } => return .Denied { reason: .InvalidUrl },
+    }
+    let parsed = try { std.url.parse(url_str)? } catch {
+        std.Malformed { .. } => return .Denied { reason: .InvalidUrl },
+    }
+    // Strictly cleartext http:// only (no https, file, gopher, etc.) and zero userinfo.
+    if parsed.scheme != "http" || !parsed.userinfo.is_empty() || parsed.host.is_empty() {
+        return .Denied { reason: .InvalidUrl }
+    }
+    let port = parsed.port ?? 80u16
+
+    // Lowercase host for allowlist checks (strip brackets around IPv6 if present for IpAddr.parse).
+    let host_bytes = std.bytes.of_str(parsed.host)
+    let host_lower_buf = std.bytes.Bytes.with_capacity(host_bytes.len())
+    for i in 0u64..host_bytes.len() {
+        host_lower_buf.push_byte(h1.ascii_lower(host_bytes[i]))
+    }
+    let host_lower = host_lower_buf.to_str() ?? ""
+
+    // Determine whether host is an IP literal (including bracketed IPv6 `[::1]`).
+    let ip_candidate: str = if host_lower.starts_with("[") && host_lower.ends_with("]") && host_lower.len() >= 2 {
+        let hb = std.bytes.of_str(host_lower)
+        std.bytes.to_str(hb[1..hb.len() - 1]) ?? ""
+    } else {
+        host_lower.clone()
+    }
+
+    let permitted = match try std.sys.IpAddr.parse(ip_candidate) {
+        .Ok(ip) => {
+            // IP literal: MUST match explicit allowed_cidrs or exact allowed_hosts entry.
+            (policy.allowed_cidrs.longest_prefix_view(ip) is .Some(_))
+                || is_host_allowlisted(policy, host_lower, port)
+        }
+        .Err(_) => {
+            // Hostname: MUST be explicitly in allowed_hosts.
+            is_host_allowlisted(policy, host_lower, port)
+        }
+    }
+    if !permitted {
+        return .Denied { reason: .TargetNotAllowed }
+    }
+
+    let path = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
+    let pq = match parsed.query {
+        .Some(q) => "$path?$q"
+        .None => move path
+    }
+    .Url {
+        host: move host_lower,
+        port,
+        path_and_query: move pq,
+    }
+}
+
+/// Evaluates an `X-Reproxy-File` or `X-Accel-Redirect` directive against named mounts (ADR-0007).
+priv fn eval_reproxy_file(policy: ReproxyPolicy, raw_path: [u8]) -> ReproxyDecision {
+    let n = raw_path.len()
+    if n == 0 || raw_path[0] != '/' {
+        return .Denied { reason: .PathTraversal }
+    }
+    // Reject NUL, backslash, query/fragment, or control bytes.
+    for i in 0u64..n {
+        let b = raw_path[i]
+        if b == 0u8 || b == '\\' || b < 0x20u8 || b == 0x7Fu8 || b == '?' || b == '#' {
+            return .Denied { reason: .PathTraversal }
+        }
+    }
+    if has_path_traversal(raw_path) {
+        return .Denied { reason: .PathTraversal }
+    }
+    let path_str = try { std.bytes.to_str(raw_path)? } catch {
+        std.Malformed { .. } => return .Denied { reason: .PathTraversal },
+    }
+
+    // Find longest matching configured mount prefix on a clean boundary.
+    let best_idx: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0u64..policy.mounts.len() {
+        let mo = policy.mounts.get_view(i)
+        if mo is .Some(m) {
+            let plen = m.prefix.len()
+            if path_str.starts_with(m.prefix) {
+                let ends_slash = plen > 0 && m.prefix.byte(plen - 1) == '/'
+                let boundary = ends_slash || path_str.len() == plen || (path_str.len() > plen && path_str.byte(plen) == '/')
+                if boundary && (best_idx is .None || plen > best_len) {
+                    best_idx = .Some(i)
+                    best_len = plen
+                }
+            }
+        }
+    }
+
+    let .Some(mi) = best_idx else {
+        return .Denied { reason: .MountNotFound }
+    }
+    let mo = policy.mounts.get_view(mi)
+    let .Some(mount) = mo else {
+        return .Denied { reason: .MountNotFound }
+    }
+
+    // Strip mount prefix and any leading slashes to form relative path inside mount.root_dir.
+    let rel_start = loop (k: u64 = best_len) {
+        if k >= n || raw_path[k] != '/' { break k }
+        continue(k + 1)
+    }
+    if rel_start >= n {
+        // Refuses serving the mount directory root itself as a file.
+        return .Denied { reason: .PathTraversal }
+    }
+    let rel = std.bytes.to_str(raw_path[rel_start..n]) ?? ""
+    let full = std.path.join(mount.root_dir, rel)
+    .File {
+        mount_root: mount.root_dir.clone(),
+        relative_path: move rel,
+        full_path: move full,
+    }
+}
+
+/// Inspects an upstream response's headers for Perlbal `X-Reproxy-File` / `X-Accel-Redirect`
+/// or `X-Reproxy-URL` directives and validates them against `policy`.
+pub fn evaluate_reproxy(
+    policy: ReproxyPolicy,
+    resp_headers: Vec<h1.Header>,
+    wire: [u8],
+    upstream_allow_reproxy: bool,
+    current_hops: u32,
+) -> ReproxyDecision {
+    let file_hdr: Option<h1.Span> = match h1.find_header(resp_headers, wire, "x-reproxy-file") {
+        .Some(sp) => .Some(sp)
+        .None => h1.find_header(resp_headers, wire, "x-accel-redirect")
+    }
+    let url_hdr = h1.find_header(resp_headers, wire, "x-reproxy-url")
+
+    if file_hdr is .None && url_hdr is .None {
+        return .None
+    }
+    if !upstream_allow_reproxy {
+        return .Denied { reason: .UpstreamNotAllowed }
+    }
+    if current_hops >= policy.max_hops {
+        return .Denied { reason: .MaxHopsExceeded }
+    }
+
+    if file_hdr is .Some(sp) {
+        return eval_reproxy_file(policy, sp.slice(wire))
+    }
+    if url_hdr is .Some(sp) {
+        return eval_reproxy_url(policy, sp.slice(wire))
+    }
+    .None
+}
+
+/// Inclusive byte range `[start, end]` per RFC 9110 §14.1.2.
+@derive(Eq, Show, Copy)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// Number of bytes included in `[r.start, r.end]`.
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    if r.end >= r.start { (r.end - r.start) + 1u64 } else { 0u64 }
+}
+
+/// Outcome of parsing an HTTP `Range` request header against a file of `total_len` bytes.
+@derive(Eq, Show, Copy)
+pub enum RangeResult {
+    /// Satisfied single byte range (`206 Partial Content`).
+    Satisfied { range: ByteRange }
+    /// Syntactically valid range that cannot be satisfied (`416 Range Not Satisfiable`).
+    Unsatisfiable { total_len: u64 }
+    /// Unsupported unit, malformed syntax, or multi-range — fall back to full `200 OK` (RFC 9110 §14.2).
+    Ignore
+}
+
+/// Parses a single-range RFC 9110 §14.1.2 `Range: bytes=...` header value against `total_len`.
+pub fn parse_byte_range(header: [u8], total_len: u64) -> RangeResult {
+    // Must start with `bytes=` (case-insensitive per RFC 9110 §14.1.1).
+    if header.len() < 7u64 || !h1.eq_ignore_ascii_case_str(header[0..6], "bytes=") {
+        return .Ignore
+    }
+    let spec = header[6..header.len()]
+    // Multi-range (contains `,`) falls back cleanly to full 200 OK.
+    for i in 0u64..spec.len() {
+        if spec[i] == ',' {
+            return .Ignore
+        }
+    }
+    // Find `-`.
+    let dash = loop (i: u64 = 0) {
+        if i >= spec.len() || spec[i] == '-' { break i }
+        continue(i + 1)
+    }
+    if dash >= spec.len() {
+        return .Ignore
+    }
+    let left = spec[0..dash]
+    let right = spec[dash + 1..spec.len()]
+
+    if left.is_empty() && right.is_empty() {
+        return .Ignore
+    }
+
+    // Suffix-byte-range-spec: `bytes=-N`
+    if left.is_empty() {
+        let suffix = match h1.parse_u64_decimal_strict(right) {
+            .Some(v) => v
+            .None => return .Ignore
+        }
+        if total_len == 0u64 || suffix == 0u64 {
+            return .Unsatisfiable { total_len }
+        }
+        let start = if suffix >= total_len { 0u64 } else { total_len - suffix }
+        return .Satisfied { range: ByteRange { start, end: total_len - 1u64 } }
+    }
+
+    let start = match h1.parse_u64_decimal_strict(left) {
+        .Some(v) => v
+        .None => return .Ignore
+    }
+
+    // Open-ended range: `bytes=start-`
+    if right.is_empty() {
+        if total_len == 0u64 || start >= total_len {
+            return .Unsatisfiable { total_len }
+        }
+        return .Satisfied { range: ByteRange { start, end: total_len - 1u64 } }
+    }
+
+    // Closed range: `bytes=start-end`
+    let req_end = match h1.parse_u64_decimal_strict(right) {
+        .Some(v) => v
+        .None => return .Ignore
+    }
+    if start > req_end {
+        return .Ignore
+    }
+    if total_len == 0u64 || start >= total_len {
+        return .Unsatisfiable { total_len }
+    }
+    let end = if req_end >= total_len { total_len - 1u64 } else { req_end }
+    .Satisfied { range: ByteRange { start, end } }
+}

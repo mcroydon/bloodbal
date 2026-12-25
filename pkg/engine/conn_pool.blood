@@ -1,0 +1,151 @@
+/// Upstream HTTP/1.1 keep-alive connection pool (`IdlePool`) with LIFO reuse and TTL eviction.
+///
+/// Stores raw descriptors (`i32`) per `(pool_idx, backend_idx)` because `std.os.Fd` is linear;
+/// every FD inserted into `IdlePool` is guaranteed to be either taken back by a caller or
+/// closed cleanly on eviction / shutdown.
+namespace engine
+
+/// One idle upstream keep-alive socket waiting for reuse.
+@derive(Eq, Show, Copy)
+pub struct IdleConn {
+    pub pool_idx: u32
+    pub backend_idx: u32
+    pub fd: i32
+    pub idle_since_ms: u64
+}
+
+/// Bounded LIFO pool of idle upstream sockets.
+pub struct IdlePool {
+    priv entries: Vec<IdleConn>
+    pub hits: u64
+    pub misses: u64
+    pub evicted: u64
+}
+
+pub fn IdlePool.new() -> IdlePool {
+    IdlePool { entries: [], hits: 0u64, misses: 0u64, evicted: 0u64 }
+}
+
+pub fn IdlePool.len(p: IdlePool) -> u64 {
+    p.entries.len()
+}
+
+/// Closes raw socket descriptor `fd` through `std.sys.Net` quietly.
+pub fn close_raw_net(fd: i32) needs { std.sys.Net } {
+    if fd >= 0i32 {
+        let f = std.os.from_raw(fd)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+/// Closes raw file descriptor `fd` through `std.sys.Fs` quietly.
+pub fn close_raw_file(fd: i32) needs { std.sys.Fs } {
+    if fd >= 0i32 {
+        let f = std.os.from_raw(fd)
+        std.sys.Fs.close(move f) ?? ()
+    }
+}
+
+/// Takes the freshest (LIFO) non-expired idle FD for `(pool_idx, backend_idx)`.
+/// Expired connections encountered during the scan are evicted and closed immediately.
+pub fn IdlePool.take(
+    mut p: IdlePool,
+    pool_idx: u32,
+    backend_idx: u32,
+    now_ms: u64,
+    idle_timeout_ms: u64,
+) -> Option<i32> needs { std.sys.Net } {
+    let i = p.entries.len()
+    loop (idx: u64 = i) {
+        if idx == 0u64 {
+            p.misses = p.misses + 1u64
+            break .None
+        }
+        let pos = idx - 1u64
+        let e = p.entries[pos]
+        let expired = idle_timeout_ms > 0u64
+            && now_ms > e.idle_since_ms
+            && (now_ms - e.idle_since_ms) >= idle_timeout_ms
+        if expired {
+            let last = p.entries.len() - 1u64
+            if pos < last {
+                p.entries[pos] = p.entries[last]
+            }
+            p.entries.truncate(last)
+            close_raw_net(e.fd)
+            p.evicted = p.evicted + 1u64
+            continue(pos)
+        }
+        if e.pool_idx == pool_idx && e.backend_idx == backend_idx {
+            let last = p.entries.len() - 1u64
+            if pos < last {
+                p.entries[pos] = p.entries[last]
+            }
+            p.entries.truncate(last)
+            p.hits = p.hits + 1u64
+            break .Some(e.fd)
+        }
+        continue(pos)
+    }
+}
+
+/// Returns an idle keep-alive FD to the pool, or closes it if the per-backend cap is reached.
+pub fn IdlePool.put(
+    mut p: IdlePool,
+    pool_idx: u32,
+    backend_idx: u32,
+    fd: i32,
+    now_ms: u64,
+    max_idle_per_backend: u32,
+) needs { std.sys.Net } {
+    if fd < 0i32 || max_idle_per_backend == 0u32 {
+        close_raw_net(fd)
+        return
+    }
+    let count: u32 = 0u32
+    for i in 0u64..p.entries.len() {
+        let e = p.entries[i]
+        if e.pool_idx == pool_idx && e.backend_idx == backend_idx {
+            count = count + 1u32
+        }
+    }
+    if count >= max_idle_per_backend {
+        close_raw_net(fd)
+        return
+    }
+    p.entries.push(IdleConn { pool_idx, backend_idx, fd, idle_since_ms: now_ms })
+}
+
+/// Evicts and closes all idle connections older than `idle_timeout_ms`.
+pub fn IdlePool.evict_expired(mut p: IdlePool, now_ms: u64, idle_timeout_ms: u64) -> u64 needs { std.sys.Net } {
+    if idle_timeout_ms == 0u64 {
+        return 0u64
+    }
+    let closed: u64 = 0u64
+    loop (pos: u64 = 0u64) {
+        if pos >= p.entries.len() {
+            break closed
+        }
+        let e = p.entries[pos]
+        if now_ms > e.idle_since_ms && (now_ms - e.idle_since_ms) >= idle_timeout_ms {
+            let last = p.entries.len() - 1u64
+            if pos < last {
+                p.entries[pos] = p.entries[last]
+            }
+            p.entries.truncate(last)
+            close_raw_net(e.fd)
+            p.evicted = p.evicted + 1u64
+            closed = closed + 1u64
+            continue(pos)
+        }
+        continue(pos + 1u64)
+    }
+}
+
+/// Closes every pooled upstream socket (used on graceful shutdown).
+pub fn IdlePool.close_all(mut p: IdlePool) needs { std.sys.Net } {
+    for i in 0u64..p.entries.len() {
+        close_raw_net(p.entries[i].fd)
+    }
+    p.entries.clear()
+}

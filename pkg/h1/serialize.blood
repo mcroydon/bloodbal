@@ -1,0 +1,171 @@
+/// Zero-copy / single-buffer RFC 9112 HTTP/1.1 request, response, and error serializer.
+///
+/// Pure sans-I/O (`caps: []`, zero `unsafe`). Enforces header hygiene (ADR-0003, ADR-0007):
+/// client hop-by-hop headers are stripped *before* proxy-injected headers are appended, and
+/// any invalid injected header name/value (e.g. containing CR/LF/NUL) is refused rather than
+/// enabling response splitting.
+namespace h1
+
+/// Standard RFC 9110 reason phrase for common HTTP status codes.
+pub fn reason_phrase(status: u16) -> str {
+    match status {
+        100 => "Continue"
+        101 => "Switching Protocols"
+        102 => "Processing"
+        103 => "Early Hints"
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        206 => "Partial Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        411 => "Length Required"
+        413 => "Content Too Large"
+        414 => "URI Too Long"
+        416 => "Range Not Satisfiable"
+        417 => "Expectation Failed"
+        421 => "Misdirected Request"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        508 => "Loop Detected"
+        _ => ""
+    }
+}
+
+/// Emits filtered raw headers, validated proxy-injected headers, framing header, and Connection header.
+priv fn write_forwarded_headers(
+    mut out: std.bytes.Bytes,
+    raw_headers: Vec<Header>,
+    wire: [u8],
+    extra_headers: Vec<OwnedHeader>,
+    options: ForwardOptions,
+) {
+    // 1. Copy surviving raw headers (hop-by-hop, Connection-nominated, reproxy, untrusted forwarded stripped).
+    for i in 0u64..raw_headers.len() {
+        let h = raw_headers[i]
+        let name = h.name.slice(wire)
+        if !should_strip_header(raw_headers, wire, name, options) {
+            out.push_bytes(name)
+            out.push_str(": ")
+            out.push_bytes(h.value.slice(wire))
+            out.push_str("\r\n")
+        }
+    }
+
+    // 2. Append proxy-injected headers AFTER stripping client hop-by-hop headers (anti-stripping defense).
+    //    Validate every injected header against CR/LF/NUL injection (anti-response-splitting defense).
+    for i in 0u64..extra_headers.len() {
+        let eh = extra_headers.get_view(i)
+        if eh is .Some(item) {
+            if is_valid_header_name_str(item.name) && is_valid_header_value_str(item.value) {
+                out.push_str(item.name)
+                out.push_str(": ")
+                out.push_str(item.value)
+                out.push_str("\r\n")
+            }
+        }
+    }
+
+    // 3. Emit canonical framing header if requested.
+    match options.emit_framing {
+        .Chunked => out.push_str("Transfer-Encoding: chunked\r\n")
+        .ContentLength { len } => {
+            out.push_str("Content-Length: ")
+            out.push_u64(len)
+            out.push_str("\r\n")
+        }
+        .None | .UntilEof => ()
+    }
+
+    // 4. Emit canonical Connection header.
+    if options.preserve_upgrade {
+        out.push_str("Connection: upgrade\r\n")
+    } else if options.keep_alive {
+        out.push_str("Connection: keep-alive\r\n")
+    } else {
+        out.push_str("Connection: close\r\n")
+    }
+
+    // 5. Terminate header section.
+    out.push_str("\r\n")
+}
+
+/// Serializes a forwarded HTTP/1.1 request head into `out`.
+pub fn write_request_head(
+    mut out: std.bytes.Bytes,
+    method: [u8],
+    target: [u8],
+    version: Version,
+    raw_headers: Vec<Header>,
+    wire: [u8],
+    extra_headers: Vec<OwnedHeader>,
+    options: ForwardOptions,
+) {
+    out.push_bytes(method)
+    out.push_byte(' ')
+    out.push_bytes(target)
+    out.push_byte(' ')
+    out.push_str(version.as_str())
+    out.push_str("\r\n")
+    write_forwarded_headers(mut out, raw_headers, wire, extra_headers, options)
+}
+
+/// Serializes a forwarded HTTP/1.1 response head into `out`.
+pub fn write_response_head(
+    mut out: std.bytes.Bytes,
+    version: Version,
+    status: u16,
+    reason: [u8],
+    raw_headers: Vec<Header>,
+    wire: [u8],
+    extra_headers: Vec<OwnedHeader>,
+    options: ForwardOptions,
+) {
+    out.push_str(version.as_str())
+    out.push_byte(' ')
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    if reason.is_empty() {
+        out.push_str(reason_phrase(status))
+    } else {
+        out.push_bytes(reason)
+    }
+    out.push_str("\r\n")
+    write_forwarded_headers(mut out, raw_headers, wire, extra_headers, options)
+}
+
+/// Serializes a minimal, self-contained plain-text HTTP/1.1 error response (e.g. 400/502/503/504).
+pub fn write_error_response(mut out: std.bytes.Bytes, status: u16, body: str, close: bool) {
+    let phrase = reason_phrase(status)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(phrase)
+    out.push_str("\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\n")
+    if close {
+        out.push_str("Connection: close\r\n")
+    } else {
+        out.push_str("Connection: keep-alive\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_str(body)
+}

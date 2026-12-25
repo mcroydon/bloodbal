@@ -1,0 +1,45 @@
+/// Native microbenchmarks for `pkg/proxy` radix routing and upstream pool selection (`blood bench`).
+namespace proxy
+
+/// Benchmarks radix-tree host + longest-prefix route resolution.
+pub fn bench_router_resolve(mut b: std.perf.Bencher) -> u64 {
+    let toml_text = "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api\"\nbackends = [\"127.0.0.1:3001\"]\n[[pools]]\nname = \"web\"\nbackends = [\"127.0.0.1:3002\"]\n[[routes]]\nhost = \"api.example.com\"\npath_prefix = \"/api/v1\"\npool = \"api\"\nstrip_prefix = true\n[[routes]]\nhost = \"*.example.com\"\npath_prefix = \"/static\"\npool = \"web\"\n[[routes]]\npath_prefix = \"/\"\npool = \"web\"\n"
+    let cfg = match try Config.from_toml(toml_text) {
+        .Ok(c) => move c
+        .Err(_) => return 0u64
+    }
+    let router = match try Router.from_config(cfg) {
+        .Ok(r) => move r
+        .Err(_) => return 0u64
+    }
+    let host = std.bytes.of_str("api.example.com")
+    let target = std.bytes.of_str("/api/v1/users/42?fields=name")
+    let acc: u64 = 0u64
+    while b.step() {
+        match router.resolve(host, target) {
+            .Matched { route_idx: _, pool_idx, rewritten_target } => {
+                acc = acc.wrapping_add(pool_idx.to_u64() + rewritten_target.len())
+            }
+            _ => ()
+        }
+    }
+    acc
+}
+
+/// Benchmarks Smooth Weighted Round-Robin backend selection across a 4-backend pool.
+pub fn bench_pool_pick_rr(mut b: std.perf.Bencher) -> u64 {
+    let toml_text = "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api\"\nbalance = \"round_robin\"\n[[pools.backends]]\naddr = \"127.0.0.1:3001\"\nweight = 5\n[[pools.backends]]\naddr = \"127.0.0.1:3002\"\nweight = 3\n[[pools.backends]]\naddr = \"127.0.0.1:3003\"\nweight = 2\n[[pools.backends]]\naddr = \"127.0.0.1:3004\"\nweight = 1\n[[routes]]\npath_prefix = \"/\"\npool = \"api\"\n"
+    let cfg = match try Config.from_toml(toml_text) {
+        .Ok(c) => move c
+        .Err(_) => return 0u64
+    }
+    let pool = UpstreamPool.from_config(cfg.pools[0])
+    let acc: u64 = 0u64
+    while b.step() {
+        if pool.pick(1000u64, .None) is .Some(bi) {
+            pool.release_ok(bi, 250u64)
+            acc = acc.wrapping_add(bi.to_u64())
+        }
+    }
+    acc
+}

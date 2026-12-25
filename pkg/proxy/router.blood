@@ -1,0 +1,458 @@
+/// Deterministic Host + Path Prefix Router (`trie.RadixMap`) and CIDR Peer ACLs (`trie.IpTable`).
+///
+/// Pure sans-I/O (`caps: []`, zero `unsafe`). Uses zero unseeded `Map`/`Set` on untrusted
+/// client keys (ADR-0004): host and path lookups run in deterministic O(key-len) time.
+namespace proxy
+
+/// CIDR-based peer access control and trusted-proxy verification (ADR-0002, ADR-0004).
+pub struct PeerPolicy {
+    priv trusted: trie.IpTable<bool>
+    priv allow: trie.IpTable<bool>
+    priv has_allow: bool
+    priv deny: trie.IpTable<bool>
+}
+
+/// Builds a compiled `PeerPolicy` from validated CIDR strings in `config`.
+pub fn PeerPolicy.from_config(config: Config) -> PeerPolicy fails { ConfigError } {
+    let trusted: trie.IpTable<bool> = trie.IpTable.new()
+    for i in 0u64..config.trusted_proxies.len() {
+        let s_opt = config.trusted_proxies.get_view(i)
+        if s_opt is .Some(s) {
+            let net = try { trie.IpNet.parse(s)? } catch {
+                _ => fail ConfigError.new("invalid trusted_proxies CIDR: $s"),
+            }
+            trusted.insert(net, true)
+        }
+    }
+
+    let allow: trie.IpTable<bool> = trie.IpTable.new()
+    for i in 0u64..config.allow_cidrs.len() {
+        let s_opt = config.allow_cidrs.get_view(i)
+        if s_opt is .Some(s) {
+            let net = try { trie.IpNet.parse(s)? } catch {
+                _ => fail ConfigError.new("invalid allow_cidrs CIDR: $s"),
+            }
+            allow.insert(net, true)
+        }
+    }
+
+    let deny: trie.IpTable<bool> = trie.IpTable.new()
+    for i in 0u64..config.deny_cidrs.len() {
+        let s_opt = config.deny_cidrs.get_view(i)
+        if s_opt is .Some(s) {
+            let net = try { trie.IpNet.parse(s)? } catch {
+                _ => fail ConfigError.new("invalid deny_cidrs CIDR: $s"),
+            }
+            deny.insert(net, true)
+        }
+    }
+
+    PeerPolicy {
+        trusted: move trusted,
+        allow: move allow,
+        has_allow: !config.allow_cidrs.is_empty(),
+        deny: move deny,
+    }
+}
+
+/// True if `ip` is permitted by `deny_cidrs` and `allow_cidrs` (deny takes precedence).
+pub fn PeerPolicy.is_allowed(p: PeerPolicy, ip: std.sys.IpAddr) -> bool {
+    if p.deny.longest_prefix_view(ip) is .Some(_) {
+        return false
+    }
+    if p.has_allow {
+        return p.allow.longest_prefix_view(ip) is .Some(_)
+    }
+    true
+}
+
+/// True if `ip` belongs to `trusted_proxies` (eligible for `Forwarded` / `X-Forwarded-*` / PROXY protocol).
+pub fn PeerPolicy.is_trusted_proxy(p: PeerPolicy, ip: std.sys.IpAddr) -> bool {
+    p.trusted.longest_prefix_view(ip) is .Some(_)
+}
+
+/// Compiled route metadata indexed by route table slots.
+@derive(Eq, Show, Copy)
+pub struct CompiledRoute {
+    pub route_idx: u32
+    pub pool_idx: u32
+    pub prefix_len: u64
+    pub prefix_ends_slash: bool
+    pub strip_prefix: bool
+}
+
+/// Wildcard host entry (e.g. `*.example.com` stored as `.example.com` suffix).
+priv struct WildcardHost {
+    suffix: str
+    table_idx: u32
+}
+
+/// Result of resolving a request `(host, target)` against a compiled `Router`.
+@derive(Eq, Show)
+pub enum RouteMatch {
+    Matched { route_idx: u32, pool_idx: u32, rewritten_target: str }
+    NotFound
+    BadTarget
+}
+
+/// Compiled Host + Path Prefix router backed by `trie.RadixMap`.
+pub struct Router {
+    priv exact_hosts: trie.RadixMap<u32>
+    priv wildcards: Vec<WildcardHost>
+    priv default_table: Option<u32>
+    priv path_tables: Vec<trie.RadixMap<u32>>
+    priv routes: Vec<CompiledRoute>
+}
+
+/// Extracts lowercase hostname without `:port` (handles `[::1]:8080` IPv6 literals).
+pub fn normalize_host_bytes(raw: [u8]) -> str {
+    let n = raw.len()
+    if n == 0 {
+        return ""
+    }
+    let end: u64 = if raw[0] == '[' {
+        // IPv6 literal: keep through closing `]`
+        let close = loop (i: u64 = 1) {
+            if i >= n { break n }
+            if raw[i] == ']' { break i + 1 }
+            continue(i + 1)
+        }
+        close
+    } else {
+        // Strip optional `:port`
+        loop (i: u64 = 0) {
+            if i >= n || raw[i] == ':' { break i }
+            continue(i + 1)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        out.push_byte(h1.ascii_lower(raw[i]))
+    }
+    out.to_str() ?? ""
+}
+
+/// Normalizes a configured host pattern to lowercase without trailing port.
+priv fn normalize_host_str(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    normalize_host_bytes(b)
+}
+
+/// Strips trailing slashes from a path prefix except for root `"/"`.
+priv fn canonical_prefix(prefix: str) -> str {
+    let n = prefix.len()
+    let end = loop (i: u64 = n) {
+        if i <= 1 || prefix.byte(i - 1) != '/' { break i }
+        continue(i - 1)
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        out.push_byte(prefix.byte(i))
+    }
+    out.to_str() ?? "/"
+}
+
+/// True if `path` contains a dot-segment `..` or percent-encoded `%2e%2e` traversal attempt.
+pub fn has_path_traversal(path: [u8]) -> bool {
+    let n = path.len()
+    let seg_start: u64 = 0
+    loop (i: u64 = 0, s: u64 = seg_start) {
+        if i >= n || path[i] == '/' {
+            let slen = i - s
+            if slen == 2 && path[s] == '.' && path[s + 1] == '.' {
+                break true
+            }
+            // Also catch `%2e.` / `.%2e` / `%2e%2e` (ASCII case-insensitive)
+            if is_encoded_dotdot(path[s..i]) {
+                break true
+            }
+            if i >= n {
+                break false
+            }
+            continue(i + 1, i + 1)
+        }
+        continue(i + 1, s)
+    }
+}
+
+priv fn is_pct_dot(b: [u8], at: u64) -> bool {
+    at + 2 < b.len()
+        && b[at] == '%'
+        && b[at + 1] == '2'
+        && h1.ascii_lower(b[at + 2]) == 'e'
+}
+
+priv fn is_encoded_dotdot(seg: [u8]) -> bool {
+    let n = seg.len()
+    if n == 4 {
+        // `.%2e` or `%2e.`
+        (seg[0] == '.' && is_pct_dot(seg, 1)) || (is_pct_dot(seg, 0) && seg[3] == '.')
+    } else if n == 6 {
+        // `%2e%2e`
+        is_pct_dot(seg, 0) && is_pct_dot(seg, 3)
+    } else {
+        false
+    }
+}
+
+/// Extracts the path-and-query slice from `raw_target` (handles origin-form and absolute-form).
+priv fn extract_path_and_query(raw_target: [u8]) -> Option<h1.Span> {
+    let n = raw_target.len()
+    if n == 0 {
+        return .None
+    }
+    if raw_target[0] == '/' {
+        return .Some(h1.Span.new(0, n))
+    }
+    // `OPTIONS *`
+    if n == 1 && raw_target[0] == '*' {
+        return .Some(h1.Span.new(0, 1))
+    }
+    // absolute-form: `http://host[:port][/path[?query]]`
+    if n >= 8
+        && h1.ascii_lower(raw_target[0]) == 'h'
+        && h1.ascii_lower(raw_target[1]) == 't'
+        && h1.ascii_lower(raw_target[2]) == 't'
+        && h1.ascii_lower(raw_target[3]) == 'p'
+        && raw_target[4] == ':'
+        && raw_target[5] == '/'
+        && raw_target[6] == '/'
+    {
+        let slash = loop (i: u64 = 7) {
+            if i >= n || raw_target[i] == '/' || raw_target[i] == '?' { break i }
+            continue(i + 1)
+        }
+        return .Some(h1.Span.new(slash, n))
+    }
+    .None
+}
+
+/// Compiles a `Router` from a validated `Config`.
+pub fn Router.from_config(config: Config) -> Router fails { ConfigError } {
+    let exact_hosts: trie.RadixMap<u32> = trie.RadixMap.new()
+    let wildcards: Vec<WildcardHost> = []
+    let default_table: Option<u32> = .None
+    let path_tables: Vec<trie.RadixMap<u32>> = []
+    let compiled_routes: Vec<CompiledRoute> = []
+
+    for r_idx in 0u64..config.routes.len() {
+        let r_opt = config.routes.get_view(r_idx)
+        let .Some(r) = r_opt else { continue }
+
+        // Resolve pool index.
+        let pool_idx = loop (p: u64 = 0) {
+            if p >= config.pools.len() { break config.pools.len() }
+            let po = config.pools.get_view(p)
+            if po is .Some(pool) {
+                if pool.name == r.pool { break p }
+            }
+            continue(p + 1)
+        }
+        if pool_idx >= config.pools.len() {
+            fail ConfigError.new("route references unknown pool: ${r.pool}")
+        }
+
+        // Find or create path_table for this host selector.
+        let host_norm = normalize_host_str(r.host)
+        let tbl_idx: u32 = if host_norm.is_empty() {
+            match default_table {
+                .Some(id) => id
+                .None => {
+                    let id = path_tables.len().to_u32()
+                    path_tables.push(trie.RadixMap.new<u32>())
+                    default_table = .Some(id)
+                    id
+                }
+            }
+        } else if host_norm.starts_with("*.") {
+            let suffix_bytes = std.bytes.of_str(host_norm)
+            let suffix = std.bytes.to_str(suffix_bytes[1..suffix_bytes.len()]) ?? ""
+            let found = loop (w: u64 = 0) {
+                if w >= wildcards.len() { break wildcards.len() }
+                let wo = wildcards.get_view(w)
+                if wo is .Some(wh) {
+                    if wh.suffix == suffix { break w }
+                }
+                continue(w + 1)
+            }
+            if found < wildcards.len() {
+                let wo = wildcards.get_view(found)
+                match wo {
+                    .Some(wh) => wh.table_idx
+                    .None => 0u32
+                }
+            } else {
+                let id = path_tables.len().to_u32()
+                path_tables.push(trie.RadixMap.new<u32>())
+                wildcards.push(WildcardHost { suffix: move suffix, table_idx: id })
+                id
+            }
+        } else {
+            let found_id: Option<u32> = match exact_hosts.get_str(host_norm) {
+                .Some(id_v) => .Some(id_v + 0u32)
+                .None => .None
+            }
+            match found_id {
+                .Some(existing) => existing
+                .None => {
+                    let id = path_tables.len().to_u32()
+                    path_tables.push(trie.RadixMap.new<u32>())
+                    exact_hosts.insert_str(host_norm, id)
+                    id
+                }
+            }
+        }
+
+        let pref = canonical_prefix(r.path_prefix)
+        let c_idx = compiled_routes.len().to_u32()
+        compiled_routes.push(CompiledRoute {
+            route_idx: r_idx.to_u32(),
+            pool_idx: pool_idx.to_u32(),
+            prefix_len: pref.len(),
+            prefix_ends_slash: pref.len() > 0 && pref.byte(pref.len() - 1) == '/',
+            strip_prefix: r.strip_prefix,
+        })
+        path_tables[tbl_idx.to_u64()].insert_str(pref, c_idx)
+    }
+
+    Router {
+        exact_hosts: move exact_hosts,
+        wildcards: move wildcards,
+        default_table,
+        path_tables: move path_tables,
+        routes: move compiled_routes,
+    }
+}
+
+/// Finds the longest segment-boundary-valid route in `table` for `path`.
+priv fn match_path_in_table(table: trie.RadixMap<u32>, routes: Vec<CompiledRoute>, path: [u8]) -> Option<u32> {
+    let best_len: u64 = 0
+    let best_idx: Option<u32> = .None
+    table.for_each_prefixes_of(path) { matched_len, c_idx =>
+        let r_opt = routes.get_view(c_idx.to_u64())
+        if r_opt is .Some(cr) {
+            let boundary_ok = cr.prefix_ends_slash
+                || matched_len == path.len()
+                || (matched_len < path.len() && path[matched_len] == '/')
+            if boundary_ok && (best_idx is .None || matched_len > best_len) {
+                best_len = matched_len
+                best_idx = .Some(c_idx)
+            }
+        }
+    }
+    best_idx
+}
+
+/// Selects a matching compiled route index, checking exact host -> longest wildcard -> default.
+priv fn find_route(r: Router, host_norm: str, path: [u8]) -> Option<u32> {
+    // 1. Exact host match
+    if !host_norm.is_empty() {
+        let exact_tbl: Option<u32> = match r.exact_hosts.get_str(host_norm) {
+            .Some(id_v) => .Some(id_v + 0u32)
+            .None => .None
+        }
+        if exact_tbl is .Some(tbl_idx) {
+            let hit = match_path_in_table(r.path_tables[tbl_idx.to_u64()], r.routes, path)
+            if hit is .Some(_) {
+                return hit
+            }
+        }
+        // 2. Wildcard host match (longest matching `.suffix`, requires non-empty label before suffix)
+        let best_suf_len: u64 = 0
+        let best_tbl: Option<u32> = .None
+        for i in 0u64..r.wildcards.len() {
+            let wo = r.wildcards.get_view(i)
+            if wo is .Some(wh) {
+                if host_norm.len() > wh.suffix.len() && host_norm.ends_with(wh.suffix) {
+                    if wh.suffix.len() > best_suf_len {
+                        best_suf_len = wh.suffix.len()
+                        best_tbl = .Some(wh.table_idx)
+                    }
+                }
+            }
+        }
+        if best_tbl is .Some(tbl_idx) {
+            let hit = match_path_in_table(r.path_tables[tbl_idx.to_u64()], r.routes, path)
+            if hit is .Some(_) {
+                return hit
+            }
+        }
+    }
+    // 3. Default catch-all host
+    if r.default_table is .Some(tbl_idx) {
+        return match_path_in_table(r.path_tables[tbl_idx.to_u64()], r.routes, path)
+    }
+    .None
+}
+
+/// Rewrites `path` + `query` when `strip_prefix` is enabled, guaranteeing a leading `'/'`.
+priv fn rewrite_target(path: [u8], query: [u8], cr: CompiledRoute) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + query.len() + 1)
+    if cr.strip_prefix && cr.prefix_len > 1 && cr.prefix_len <= path.len() {
+        let rest = path[cr.prefix_len..path.len()]
+        if rest.is_empty() {
+            out.push_byte('/')
+        } else if rest[0] != '/' {
+            out.push_byte('/')
+            out.push_bytes(rest)
+        } else {
+            out.push_bytes(rest)
+        }
+    } else if path.is_empty() {
+        out.push_byte('/')
+    } else {
+        out.push_bytes(path)
+    }
+    if !query.is_empty() {
+        out.push_bytes(query)
+    }
+    out.to_str() ?? "/"
+}
+
+/// Resolves `(host, raw_target)` against `r`, rejecting path traversal attempts cleanly.
+pub fn Router.resolve(r: Router, host: [u8], raw_target: [u8]) -> RouteMatch {
+    let pq_span = match extract_path_and_query(raw_target) {
+        .Some(sp) => sp
+        .None => return .BadTarget
+    }
+    let pq = pq_span.slice(raw_target)
+    // Split path and `?query`.
+    let qpos = loop (i: u64 = 0) {
+        if i >= pq.len() || pq[i] == '?' { break i }
+        continue(i + 1)
+    }
+    let path = pq[0..qpos]
+    let query = pq[qpos..pq.len()]
+
+    let is_asterisk = path.len() == 1 && path[0] == '*'
+    if !path.is_empty() && !is_asterisk {
+        if has_path_traversal(path) {
+            return .BadTarget
+        }
+    }
+
+    let match_path = if path.is_empty() || is_asterisk {
+        std.bytes.of_str("/")
+    } else {
+        std.bytes.of_str(std.bytes.to_str(path) ?? "/")
+    }
+    let host_norm = normalize_host_bytes(host)
+    let hit = find_route(r, host_norm, match_path)
+    match hit {
+        .None => .NotFound
+        .Some(c_idx) => {
+            let cr_opt = r.routes.get_view(c_idx.to_u64())
+            match cr_opt {
+                .Some(cr) => {
+                    let rewritten = if is_asterisk { "*" } else { rewrite_target(path, query, cr) }
+                    .Matched {
+                        route_idx: cr.route_idx,
+                        pool_idx: cr.pool_idx,
+                        rewritten_target: move rewritten,
+                    }
+                }
+                .None => .NotFound
+            }
+        }
+    }
+}

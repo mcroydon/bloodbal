@@ -1,0 +1,11 @@
+Package {
+    name: "proxy"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "h1" }
+        Dep { name: "trie", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

@@ -1,0 +1,205 @@
+/// Perlbal `X-Reproxy-File` / Nginx `X-Accel-Redirect` filesystem containment,
+/// RFC 9110 `206 Partial Content` / `416` framing, and zero-copy `std.sys.Net.sendfile` streaming.
+///
+/// Security (ADR-0007): Resolves both `mount_root` and `full_path` via `std.sys.Fs.resolve`
+/// (rejecting symlinks that escape `mount_root`), opens with `ReadNonBlockNoFollow` where
+/// supported, verifies `FileKind.File` (rejects directories/FIFOs/devices), and uses kernel
+/// `sendfile(2)` via `std.sys.Net.sendfile`.
+namespace engine
+
+/// Active file stream being sent to a client socket via `std.sys.Net.sendfile`.
+@derive(Eq, Show, Copy)
+pub struct FileStream {
+    pub fd: i32
+    pub offset: u64
+    pub remaining: u64
+}
+
+/// Outcome of attempting to open and frame a reproxied local file.
+pub enum ReproxyFileOpen {
+    /// Ready to send `head` bytes followed by `stream` via `sendfile_step`.
+    Ready { head: std.bytes.Bytes, stream: FileStream }
+    /// Immediate complete response (e.g. `404`, `403`, `416`, `502` — no file FD held open).
+    ErrorResponse { response: std.bytes.Bytes }
+}
+
+/// Verifies `resolved_file` stays strictly inside `resolved_root` on a path-separator boundary.
+pub fn is_within_root(resolved_root: str, resolved_file: str) -> bool {
+    if resolved_root.is_empty() || resolved_file.is_empty() {
+        return false
+    }
+    if !resolved_file.starts_with(resolved_root) {
+        return false
+    }
+    let rlen = resolved_root.len()
+    let flen = resolved_file.len()
+    if flen <= rlen {
+        return false
+    }
+    // Root ends with `/` or the next byte in resolved_file is `/`.
+    resolved_root.byte(rlen - 1) == '/' || resolved_file.byte(rlen) == '/'
+}
+
+/// Opens `full_path` under `mount_root` with symlink-escape protection, validates `Range`,
+/// and builds the `200 OK` or `206 Partial Content` response head.
+pub fn open_reproxy_file(
+    mount_root: str,
+    full_path: str,
+    range_header: Option<[u8]>,
+    keep_alive: bool,
+    pseudonym: str,
+) -> ReproxyFileOpen needs { std.sys.Fs } {
+    // 1. Canonicalize mount root and target file to defeat symlink escapes (ADR-0007).
+    let canon_root = try { std.sys.Fs.resolve(mount_root)? } catch {
+        std.sys.IoError { .. } => {
+            let err_buf = std.bytes.Bytes.new()
+            h1.write_error_response(mut err_buf, 502u16, "reproxy mount unavailable\n", !keep_alive)
+            return .ErrorResponse { response: move err_buf }
+        }
+    }
+    let canon_file = try { std.sys.Fs.resolve(full_path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let status: u16 = if kind is .NotFound { 404u16 } else { 502u16 }
+            let msg = if status == 404u16 { "not found\n" } else { "reproxy file unavailable\n" }
+            let err_buf = std.bytes.Bytes.new()
+            h1.write_error_response(mut err_buf, status, msg, !keep_alive)
+            return .ErrorResponse { response: move err_buf }
+        }
+    }
+    if !is_within_root(canon_root, canon_file) {
+        let err_buf = std.bytes.Bytes.new()
+        h1.write_error_response(mut err_buf, 403u16, "forbidden\n", !keep_alive)
+        return .ErrorResponse { response: move err_buf }
+    }
+
+    // 2. Open target file cleanly (no symlink follow on final component; fallback to Read for MemFs).
+    let fd_res = try std.sys.Fs.open(canon_file, .ReadNonBlockNoFollow)
+    let file_fd = match move fd_res {
+        .Ok(f) => move f
+        .Err(_) => {
+            try { std.sys.Fs.open(canon_file, .Read)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    let status: u16 = if kind is .NotFound { 404u16 } else { 502u16 }
+                    let err_buf = std.bytes.Bytes.new()
+                    h1.write_error_response(mut err_buf, status, "reproxy open failed\n", !keep_alive)
+                    return .ErrorResponse { response: move err_buf }
+                }
+            }
+        }
+    }
+
+    // 3. Stat the opened FD (eliminates TOCTOU) and require a regular file.
+    let st = try { std.sys.Fs.stat_fd(file_fd)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close(move file_fd) ?? ()
+            let err_buf = std.bytes.Bytes.new()
+            h1.write_error_response(mut err_buf, 502u16, "reproxy stat failed\n", !keep_alive)
+            return .ErrorResponse { response: move err_buf }
+        }
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close(move file_fd) ?? ()
+        let err_buf = std.bytes.Bytes.new()
+        h1.write_error_response(mut err_buf, 403u16, "not a regular file\n", !keep_alive)
+        return .ErrorResponse { response: move err_buf }
+    }
+
+    let total_len = st.len
+    let content_type = std.mime.from_path(canon_file) ?? "application/octet-stream"
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" }
+
+    // 4. Evaluate optional RFC 9110 Range header.
+    let (status, offset, send_len, content_range) = match range_header {
+        .Some(rh) => {
+            match proxy.parse_byte_range(rh, total_len) {
+                .Satisfied { range } => {
+                    let cr = "bytes ${range.start}-${range.end}/$total_len"
+                    (206u16, range.start, range.len(), cr)
+                }
+                .Unsatisfiable { total_len: tl } => {
+                    std.sys.Fs.close(move file_fd) ?? ()
+                    let out = std.bytes.Bytes.new()
+                    out.push_str("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */")
+                    out.push_u64(tl)
+                    out.push_str("\r\nContent-Length: 0\r\nVia: 1.1 ")
+                    out.push_str(pseudonym)
+                    out.push_str("\r\nConnection: ")
+                    out.push_str(conn_hdr)
+                    out.push_str("\r\n\r\n")
+                    return .ErrorResponse { response: move out }
+                }
+                .Ignore => (200u16, 0u64, total_len, "")
+            }
+        }
+        .None => (200u16, 0u64, total_len, "")
+    }
+
+    let head = std.bytes.Bytes.with_capacity(256)
+    head.push_str("HTTP/1.1 ")
+    head.push_u64(status.to_u64())
+    head.push_byte(' ')
+    head.push_str(h1.reason_phrase(status))
+    head.push_str("\r\nContent-Type: ")
+    head.push_str(content_type)
+    head.push_str("\r\nAccept-Ranges: bytes\r\nContent-Length: ")
+    head.push_u64(send_len)
+    if !content_range.is_empty() {
+        head.push_str("\r\nContent-Range: ")
+        head.push_str(content_range)
+    }
+    head.push_str("\r\nVia: 1.1 ")
+    head.push_str(pseudonym)
+    head.push_str("\r\nConnection: ")
+    head.push_str(conn_hdr)
+    head.push_str("\r\n\r\n")
+
+    let raw_fd = std.os.into_raw(move file_fd)
+    .Ready {
+        head: move head,
+        stream: FileStream { fd: raw_fd, offset, remaining: send_len },
+    }
+}
+
+/// Outcome of one non-blocking socket or `sendfile` I/O step.
+@derive(Eq, Show, Copy)
+pub enum IoStep {
+    Moved { bytes: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+/// Maps `std.sys.IoError` to `IoStep` (`WouldBlock`/`EINTR` -> `.Blocked`).
+pub fn step_of_io_err(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed }
+        _ => .Failed
+    }
+}
+
+/// Sends up to 64 KiB of `file` to `sock_fd` using `std.sys.Net.sendfile` (kernel zero-copy
+/// with automatic `Fs.read_at` fallback on virtual/simulated descriptors).
+pub fn sendfile_step(sock_fd: i32, mut file: FileStream) -> IoStep needs { std.sys.Net, std.sys.Fs } {
+    if file.remaining == 0u64 {
+        return .Ended
+    }
+    let chunk = if file.remaining < 65_536u64 { file.remaining } else { 65_536u64 }
+    let s = std.os.from_raw(sock_fd)
+    let f = std.os.from_raw(file.fd)
+    let step: IoStep = try {
+        let n = std.sys.Net.sendfile(s, f, file.offset, chunk)?
+        if n == 0u64 {
+            .Ended
+        } else {
+            file.offset = file.offset + n
+            file.remaining = file.remaining - n
+            .Moved { bytes: n }
+        }
+    } catch {
+        err => step_of_io_err(err)
+    }
+    let _ = std.os.into_raw(move f)
+    let _ = std.os.into_raw(move s)
+    step
+}

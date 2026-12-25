@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Build, Test & RFC 9112 Conformance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain version
+        run: blood --version
+
+      - name: Typecheck workspace
+        run: blood check
+
+      - name: Run seeded fuzz and property tests (512 seeds)
+        run: blood test --seeds 512
+
+      - name: Run full unit, security, TUI, and E2E test suite
+        run: blood test
+
+      - name: Check workspace lint (0 findings in bloodbal)
+        run: |
+          out=$(blood lint 2>&1 | grep -v '^terminal\.' | grep -v '^\.blood/pkgs/' || true)
+          if [ -n "$out" ]; then
+            echo "$out"
+            exit 1
+          fi
+
+      - name: Build optimized bloodbal binary
+        run: blood build bloodbal.main --opt 3 --lto thin -o target/bloodbal
+
+      - name: Validate example TOML config
+        run: ./target/bloodbal -c examples/bloodbal.toml --check-config
+
+      - name: Run RFC 9112 black-box conformance probe
+        run: python3 conformance/runners/rfc9112_probe.py ./target/bloodbal

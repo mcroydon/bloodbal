@@ -1,0 +1,242 @@
+/// Security, reproxy SSRF/traversal, RFC 9110 Range, HAProxy PROXY protocol v1/v2,
+/// and zero-trap fuzz tests for `pkg/proxy`.
+///
+/// PROXY protocol test vectors informed by `pires/go-proxyproto` (MIT).
+namespace proxy
+
+priv fn sb(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn make_reproxy_policy() -> ReproxyPolicy fails { ConfigError } {
+    ReproxyPolicy.from_config(ReproxyConfig {
+        max_hops: 2u32,
+        allowed_hosts: ["storage.internal:9000", "blobs.internal"],
+        allowed_cidrs: ["10.20.0.0/16"],
+        mounts: [
+            ReproxyMountConfig { prefix: "/internal/media/", root_dir: "/var/media" },
+            ReproxyMountConfig { prefix: "/internal/static", root_dir: "/srv/static" },
+        ],
+    })?
+}
+
+priv fn parse_resp_for_reproxy(raw_str: str) -> (Vec<u8>, h1.ResponseHead) {
+    let wire = sb(raw_str)
+    let head = match h1.parse_response_head(wire, .Get, h1.Limits.default()) {
+        .Complete { head } => head
+        _ => {
+            assert false
+            h1.ResponseHead {
+                version: .Http11,
+                status: 500u16,
+                reason: h1.Span.empty(),
+                headers: [],
+                framing: .None,
+                keep_alive: false,
+                is_upgrade: false,
+                head_len: 0u64,
+            }
+        }
+    }
+    (move wire, move head)
+}
+
+test "reproxy: X-Reproxy-URL allows explicit internal host/CIDR and blocks SSRF, metadata, userinfo, and excess hops" {
+    let pol = make_reproxy_policy()?
+
+    // Allowed host + port
+    let (w1, h1_r) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://storage.internal:9000/obj/42?sig=1\r\nContent-Length: 0\r\n\r\n")
+    assert match evaluate_reproxy(pol, h1_r.headers, w1, true, 0u32) {
+        .Url { host, port, path_and_query } => host == "storage.internal" && port == 9000u16 && path_and_query == "/obj/42?sig=1"
+        _ => false
+    }
+
+    // Allowed CIDR IP
+    let (w2, h2_r) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://10.20.1.5:8080/blob\r\nContent-Length: 0\r\n\r\n")
+    assert match evaluate_reproxy(pol, h2_r.headers, w2, true, 0u32) {
+        .Url { host, port, path_and_query } => host == "10.20.1.5" && port == 8080u16 && path_and_query == "/blob"
+        _ => false
+    }
+
+    // Denied: upstream_allow_reproxy == false
+    assert evaluate_reproxy(pol, h1_r.headers, w1, false, 0u32) == .Denied { reason: .UpstreamNotAllowed }
+
+    // Denied: max_hops exceeded
+    assert evaluate_reproxy(pol, h1_r.headers, w1, true, 2u32) == .Denied { reason: .MaxHopsExceeded }
+
+    // SSRF blocked: AWS/GCP/Azure link-local metadata 169.254.169.254
+    let (w_meta, h_meta) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_meta.headers, w_meta, true, 0u32) == .Denied { reason: .TargetNotAllowed }
+
+    // SSRF blocked: loopback 127.0.0.1 and [::1]
+    let (w_lo, h_lo) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://127.0.0.1:6379/\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_lo.headers, w_lo, true, 0u32) == .Denied { reason: .TargetNotAllowed }
+    let (w_v6, h_v6) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://[::1]:8080/admin\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_v6.headers, w_v6, true, 0u32) == .Denied { reason: .TargetNotAllowed }
+
+    // SSRF blocked: arbitrary external host
+    let (w_ext, h_ext) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://evil.example.com/steal\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_ext.headers, w_ext, true, 0u32) == .Denied { reason: .TargetNotAllowed }
+
+    // Rejected: non-http scheme and userinfo injection
+    let (w_https, h_https) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: https://blobs.internal/x\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_https.headers, w_https, true, 0u32) == .Denied { reason: .InvalidUrl }
+    let (w_ui, h_ui) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://admin:pass@blobs.internal/x\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_ui.headers, w_ui, true, 0u32) == .Denied { reason: .InvalidUrl }
+}
+
+test "reproxy: X-Reproxy-File and X-Accel-Redirect enforce mount roots and reject path traversal" {
+    let pol = make_reproxy_policy()?
+
+    let (w1, h1_r) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-File: /internal/media/2026/clip.mp4\r\nContent-Length: 0\r\n\r\n")
+    assert match evaluate_reproxy(pol, h1_r.headers, w1, true, 0u32) {
+        .File { mount_root, relative_path, full_path } =>
+            mount_root == "/var/media" && relative_path == "2026/clip.mp4" && full_path == "/var/media/2026/clip.mp4"
+        _ => false
+    }
+
+    let (w2, h2_r) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Accel-Redirect: /internal/static/app.js\r\nContent-Length: 0\r\n\r\n")
+    assert match evaluate_reproxy(pol, h2_r.headers, w2, true, 0u32) {
+        .File { mount_root, relative_path, full_path } =>
+            mount_root == "/srv/static" && relative_path == "app.js" && full_path == "/srv/static/app.js"
+        _ => false
+    }
+
+    // Traversal, encoded traversal, backslash, unmounted path, mount root itself
+    let (w_t1, h_t1) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-File: /internal/media/../etc/passwd\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_t1.headers, w_t1, true, 0u32) == .Denied { reason: .PathTraversal }
+
+    let (w_t2, h_t2) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Accel-Redirect: /internal/media/%2e%2e/secret\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_t2.headers, w_t2, true, 0u32) == .Denied { reason: .PathTraversal }
+
+    let (w_t3, h_t3) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-File: /internal/media/a\\b\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_t3.headers, w_t3, true, 0u32) == .Denied { reason: .PathTraversal }
+
+    let (w_nm, h_nm) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-File: /etc/passwd\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_nm.headers, w_nm, true, 0u32) == .Denied { reason: .MountNotFound }
+
+    let (w_dir, h_dir) = parse_resp_for_reproxy("HTTP/1.1 200 OK\r\nX-Reproxy-File: /internal/media/\r\nContent-Length: 0\r\n\r\n")
+    assert evaluate_reproxy(pol, h_dir.headers, w_dir, true, 0u32) == .Denied { reason: .PathTraversal }
+}
+
+test "RFC 9110 Range header parsing covers closed, open, suffix, clamping, 416, and ignore" {
+    assert parse_byte_range(sb("bytes=0-499"), 1000u64) == .Satisfied { range: ByteRange { start: 0u64, end: 499u64 } }
+    assert parse_byte_range(sb("bytes=500-"), 1000u64) == .Satisfied { range: ByteRange { start: 500u64, end: 999u64 } }
+    assert parse_byte_range(sb("bytes=-200"), 1000u64) == .Satisfied { range: ByteRange { start: 800u64, end: 999u64 } }
+    assert parse_byte_range(sb("bytes=-5000"), 1000u64) == .Satisfied { range: ByteRange { start: 0u64, end: 999u64 } }
+    assert parse_byte_range(sb("bytes=900-5000"), 1000u64) == .Satisfied { range: ByteRange { start: 900u64, end: 999u64 } }
+    assert parse_byte_range(sb("bytes=1000-"), 1000u64) == .Unsatisfiable { total_len: 1000u64 }
+    assert parse_byte_range(sb("bytes=-0"), 1000u64) == .Unsatisfiable { total_len: 1000u64 }
+    assert parse_byte_range(sb("bytes=0-0"), 0u64) == .Unsatisfiable { total_len: 0u64 }
+    assert parse_byte_range(sb("bytes=0-1, 2-3"), 1000u64) == .Ignore
+    assert parse_byte_range(sb("items=0-5"), 1000u64) == .Ignore
+    assert parse_byte_range(sb("bytes=500-100"), 1000u64) == .Ignore
+}
+
+test "HAProxy PROXY protocol v1 vectors (TCP4, TCP6, UNKNOWN, prefixes, malformed)" {
+    let v4 = sb("PROXY TCP4 203.0.113.10 198.51.100.1 56324 80\r\nGET / HTTP/1.1\r\n")
+    assert match parse_proxy_protocol(v4) {
+        .Complete { header } =>
+            header.version == .V1
+                && header.command == .Proxy
+                && header.consumed == 47u64
+                && header.src == .Some(std.sys.SocketAddr.parse("203.0.113.10:56324")?)
+                && header.dst == .Some(std.sys.SocketAddr.parse("198.51.100.1:80")?)
+        _ => false
+    }
+
+    let v6 = sb("PROXY TCP6 2001:db8::1 2001:db8::2 41234 8080\r\n")
+    assert match parse_proxy_protocol(v6) {
+        .Complete { header } =>
+            header.version == .V1
+                && header.command == .Proxy
+                && header.consumed == v6.len()
+                && header.src == .Some(std.sys.SocketAddr.parse("[2001:db8::1]:41234")?)
+        _ => false
+    }
+
+    let unk = sb("PROXY UNKNOWN ffff::1 ffff::2 1234 5678\r\n")
+    assert match parse_proxy_protocol(unk) {
+        .Complete { header } => header.version == .V1 && header.command == .Local && header.src is .None
+        _ => false
+    }
+
+    // Strict prefixes return Incomplete
+    for cut in 0u64..47u64 {
+        assert parse_proxy_protocol(v4[0..cut]) == .Incomplete
+    }
+
+    // Malformed v1 cases
+    assert match parse_proxy_protocol(sb("PROXY TCP4 1.2.3.4 5.6.7.8 80 80\n")) { .Error { err: _ } => true, _ => false }
+    assert match parse_proxy_protocol(sb("PROXY TCP4 1.2.3.4 5.6.7.8 080 80\r\n")) { .Error { err } => err == .InvalidV1Port, _ => false }
+    assert match parse_proxy_protocol(sb("PROXY TCP4 999.2.3.4 5.6.7.8 80 80\r\n")) { .Error { err } => err == .InvalidV1Address, _ => false }
+    assert match parse_proxy_protocol(sb("GET / HTTP/1.1\r\n")) { .Error { err } => err == .BadSignature, _ => false }
+}
+
+priv fn push_v2_sig(mut out: std.bytes.Bytes) {
+    let sig: [u8; 12] = [0x0Du8, 0x0Au8, 0x0Du8, 0x0Au8, 0x00u8, 0x0Du8, 0x0Au8, 0x51u8, 0x55u8, 0x49u8, 0x54u8, 0x0Au8]
+    for i in 0u64..12u64 {
+        out.push_byte(sig[i])
+    }
+}
+
+test "HAProxy PROXY protocol v2 vectors (IPv4 + TLVs, IPv6, LOCAL, malformed)" {
+    // v2 PROXY TCP4 (12B addr + 4B trailing TLV = 16B payload)
+    let p4 = std.bytes.Bytes.new()
+    push_v2_sig(mut p4)
+    p4.push_byte(0x21u8) // version=2, cmd=PROXY
+    p4.push_byte(0x11u8) // AF_INET, STREAM
+    p4.push_byte(0x00u8)
+    p4.push_byte(0x10u8) // len = 16
+    // src 192.0.2.55, dst 198.51.100.2, sport 51500 (0xC92C), dport 8080 (0x1F90)
+    p4.push_bytes([192u8, 0u8, 2u8, 55u8, 198u8, 51u8, 100u8, 2u8, 0xC9u8, 0x2Cu8, 0x1Fu8, 0x90u8])
+    // 4-byte NOOP TLV
+    p4.push_bytes([0x04u8, 0x00u8, 0x01u8, 0x00u8])
+    p4.push_str("GET / HTTP/1.1\r\n")
+
+    assert match parse_proxy_protocol(p4.view_of()) {
+        .Complete { header } =>
+            header.version == .V2
+                && header.command == .Proxy
+                && header.consumed == 32u64
+                && header.src == .Some(std.sys.SocketAddr.parse("192.0.2.55:51500")?)
+                && header.dst == .Some(std.sys.SocketAddr.parse("198.51.100.2:8080")?)
+        _ => false
+    }
+
+    // v2 LOCAL health check (0-byte payload)
+    let loc = std.bytes.Bytes.new()
+    push_v2_sig(mut loc)
+    loc.push_bytes([0x20u8, 0x00u8, 0x00u8, 0x00u8])
+    assert match parse_proxy_protocol(loc.view_of()) {
+        .Complete { header } => header.version == .V2 && header.command == .Local && header.consumed == 16u64
+        _ => false
+    }
+
+    // v2 truncated IPv4 payload (len = 8 < 12)
+    let trunc = std.bytes.Bytes.new()
+    push_v2_sig(mut trunc)
+    trunc.push_bytes([0x21u8, 0x11u8, 0x00u8, 0x08u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+    assert parse_proxy_protocol(trunc.view_of()) == .Error { err: .V2TruncatedAddress }
+
+    // v2 oversized payload rejected by cap
+    let huge = std.bytes.Bytes.new()
+    push_v2_sig(mut huge)
+    huge.push_bytes([0x21u8, 0x11u8, 0xFFu8, 0xFFu8])
+    assert parse_proxy_protocol(huge.view_of(), 4096u64) == .Error { err: .V2PayloadTooLarge }
+}
+
+test "fuzz: arbitrary bytes never trap PROXY protocol, Range, or host/path helpers" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let len = random.pick(128)
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        buf.push_byte(random.pick(256).to_u8())
+    }
+    let slice = buf.view_of()
+    let _ = parse_proxy_protocol(slice)
+    let _ = parse_byte_range(slice, random.pick(4096))
+    let _ = has_path_traversal(slice)
+    let _ = normalize_host_bytes(slice)
+    assert true
+}

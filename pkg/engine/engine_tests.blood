@@ -1,0 +1,734 @@
+/// End-to-end loopback integration tests for `pkg/engine`:
+/// - HTTP/1.1 reverse proxying, prefix stripping, header hygiene, and keep-alive `IdlePool` reuse
+/// - Chunked request + `Expect: 100-continue` + chunked response
+/// - RFC 9112 smuggling rejection over live TCP (`400 Bad Request` + close)
+/// - Perlbal `X-Reproxy-File` (`sendfile`, `206 Partial Content`, `416`, traversal/mount denial)
+/// - Perlbal `X-Reproxy-URL` (allowlisted internal fetch + `169.254.169.254` SSRF denial)
+/// - Blind `101 Switching Protocols` Upgrade bidirectional tunnel (zero crypto)
+namespace engine
+
+priv layer TestPeer: proxy.PeerInfo {
+    fn peer_identity(_fd: i32) -> proxy.PeerIdentity {
+        .Tcp { addr: std.sys.SocketAddr.localhost(55555u16) }
+    }
+}
+
+/// Binds a loopback TCP listener on an ephemeral port and returns `(port, raw_fd)` leak-free.
+priv fn bind_ephemeral() -> (u16, i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let port_res = try std.sys.Net.local_port(listener)
+    match port_res {
+        .Ok(port) => (port, std.os.into_raw(move listener))
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+}
+
+priv fn run_proxy_raw(
+    toml_cfg: str,
+    raw_listener: i32,
+    stop: std.sync.Atomic<bool>,
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+    let eng = try {
+        let cfg = proxy.Config.from_toml(toml_cfg)?
+        Engine.new(move cfg)?
+    } catch {
+        proxy.ConfigError { message } => fail std.sys.io(.Invalid, message)
+    }
+    let listener = std.os.from_raw(raw_listener)
+    eng.serve_listener(move listener, false, 500u64) { => stop.load(.Acquire) }?
+}
+
+/// Reads from blocking `fd` until `marker` appears in `buf` or EOF.
+priv fn read_until(fd: std.os.Fd, mut buf: std.bytes.Bytes, marker: str) -> bool needs { std.sys.Net } {
+    loop {
+        let s = buf.to_str() ?? ""
+        if s.contains(marker) {
+            break true
+        }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096u64) ?? 0u64
+        if n == 0u64 {
+            break false
+        }
+    }
+}
+
+/// Reads from blocking `fd` until EOF and returns collected bytes as UTF-8 text.
+priv fn read_all_str(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096u64) ?? 0u64
+        if n == 0u64 { break }
+    }
+    buf.to_str() ?? ""
+}
+
+/// Connects to `127.0.0.1:port`, sends `req`, reads full response until EOF, and closes cleanly.
+priv fn roundtrip_close(port: u16, req: str) -> str needs { std.sys.Net } {
+    let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    let .Ok(fd) = move dialed else { return "" }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let sent = try std.sys.Net.send(fd, std.bytes.of_str(req))
+    if sent.is_err() {
+        return ""
+    }
+    read_all_str(fd)
+}
+
+/// Reads one full HTTP/1.1 request head + Content-Length body from `fd` on a mock backend.
+priv fn read_mock_req(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<(h1.RequestHead, Vec<u8>, std.bytes.Bytes)> needs { std.sys.Net } {
+    loop {
+        match h1.parse_request_head(buf.view_of(), h1.Limits.default()) {
+            .Complete { head } => {
+                let need = match head.framing {
+                    .ContentLength { len } => head.head_len + len
+                    _ => head.head_len
+                }
+                while buf.len() < need {
+                    let n = std.sys.Net.recv_upto(fd, mut buf, 4096u64) ?? 0u64
+                    if n == 0u64 { return .None }
+                }
+                let raw_copy = std.bytes.Bytes.with_capacity(head.head_len)
+                raw_copy.push_bytes(buf.view_of()[0..head.head_len])
+                let body = std.bytes.Bytes.new()
+                if need > head.head_len {
+                    body.push_bytes(buf.view_of()[head.head_len..need])
+                }
+                buf.consume(need)
+                return .Some((move head, std.bytes.Bytes.into_vec(move raw_copy), move body))
+            }
+            .Incomplete => {
+                let n = std.sys.Net.recv_upto(fd, mut buf, 4096u64) ?? 0u64
+                if n == 0u64 { return .None }
+            }
+            .Error { err: _ } => return .None
+        }
+    }
+}
+
+/// Mock echo backend: handles up to `max_reqs` keep-alive requests on one accepted connection.
+priv fn run_echo_backend(raw_listener: i32, max_reqs: u64) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    let accepted = try std.sys.Net.accept(listener)
+    let .Ok(conn) = move accepted else { return }
+    defer { std.sys.Net.close_quiet(move conn) }
+
+    let buf = std.bytes.Bytes.new()
+    for _ in 0u64..max_reqs {
+        let got = read_mock_req(conn, mut buf)
+        let .Some((head, wire, body)) = move got else { break }
+        let target = std.bytes.to_str(head.target.slice(wire)) ?? ""
+        let method = std.bytes.to_str(head.method_span.slice(wire)) ?? ""
+        let via = match h1.find_header(head.headers, wire, "via") {
+            .Some(sp) => std.bytes.to_str(sp.slice(wire)) ?? ""
+            .None => ""
+        }
+        let has_reproxy = h1.find_header(head.headers, wire, "x-reproxy-url").is_some()
+        let body_str = body.to_str() ?? ""
+        let payload = "m=$method t=$target via=$via reproxy=$has_reproxy body=$body_str"
+        let resp = std.bytes.Bytes.new()
+        resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ")
+        resp.push_u64(payload.len())
+        resp.push_str("\r\nConnection: keep-alive\r\n\r\n")
+        resp.push_str(payload)
+        std.sys.Net.send(conn, resp.view_of()) ?? ()
+    }
+}
+
+priv fn drive_keepalive_client(proxy_port: u16) -> (str, str) needs { std.sys.Net } {
+    let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)
+    let .Ok(cli) = move dialed else { return ("", "") }
+    defer { std.sys.Net.close_quiet(move cli) }
+
+    let r1 = "GET /api/hello?k=1 HTTP/1.1\r\nHost: test.local\r\nX-Reproxy-URL: http://evil/\r\n\r\n"
+    let _ = try std.sys.Net.send(cli, std.bytes.of_str(r1))
+    let rx = std.bytes.Bytes.new()
+    let _ = read_until(cli, mut rx, "body=")
+    let s1 = rx.to_str() ?? ""
+
+    let r2 = "POST /api/submit HTTP/1.1\r\nHost: test.local\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-world"
+    let _ = try std.sys.Net.send(cli, std.bytes.of_str(r2))
+    let s2 = read_all_str(cli)
+    (move s1, move s2)
+}
+
+test "end-to-end reverse proxy: prefix strip, header hygiene, POST body, and IdlePool keep-alive reuse" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"api\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/api\"\npool = \"api\"\nstrip_prefix = true\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let (s1, s2, stats) = scope {
+            let t_up = fork { run_echo_backend(up_raw, 2u64) }
+            let t_proxy = fork { run_proxy_raw(toml_cfg, proxy_raw, stop)? }
+            let (r1, r2) = drive_keepalive_client(proxy_port)
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let st = std.tasks.Task.join(move t_proxy)
+            (move r1, move r2, move st)
+        }
+
+        assert s1.contains("HTTP/1.1 200 OK")
+        assert s1.contains("m=GET t=/hello?k=1 via=1.1 bloodbal reproxy=false body=")
+        assert s1.contains("Via: 1.1 bloodbal")
+        assert s2.contains("HTTP/1.1 200 OK")
+        assert s2.contains("m=POST t=/submit via=1.1 bloodbal reproxy=false body=hello-world")
+
+        let st = stats?
+        assert st.requests_completed == 2u64
+        assert st.pool_hits >= 1u64
+    }
+}
+
+/// Mock backend that replies with a chunked body echoing the received request body.
+priv fn run_chunked_backend(raw_listener: i32) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    let accepted = try std.sys.Net.accept(listener)
+    let .Ok(conn) = move accepted else { return }
+    defer { std.sys.Net.close_quiet(move conn) }
+
+    let buf = std.bytes.Bytes.new()
+    let got = read_mock_req(conn, mut buf)
+    let .Some((_, _, body)) = move got else { return }
+    let bstr = body.to_str() ?? ""
+    let resp = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    h1.write_chunk(mut resp, std.bytes.of_str("echo:"))
+    h1.write_chunk(mut resp, std.bytes.of_str(bstr))
+    h1.write_final_chunk(mut resp)
+    std.sys.Net.send(conn, resp.view_of()) ?? ()
+}
+
+priv fn drive_chunked_100_client(proxy_port: u16) -> (bool, str) needs { std.sys.Net } {
+    let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)
+    let .Ok(cli) = move dialed else { return (false, "") }
+    defer { std.sys.Net.close_quiet(move cli) }
+
+    let head = "POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+    let _ = try std.sys.Net.send(cli, std.bytes.of_str(head))
+    let rx = std.bytes.Bytes.new()
+    let got_100 = read_until(cli, mut rx, "100 Continue\r\n\r\n")
+    let _ = try std.sys.Net.send(cli, std.bytes.of_str("5\r\nblood\r\n3\r\nbal\r\n0\r\n\r\n"))
+    let tail = read_all_str(cli)
+    (got_100, move tail)
+}
+
+test "end-to-end chunked request, Expect 100-continue, chunked response, and smuggling rejection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"default\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"default\"\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let (bad_resp, got_100, tail, stats) = scope {
+            let t_up = fork { run_chunked_backend(up_raw) }
+            let t_proxy = fork { run_proxy_raw(toml_cfg, proxy_raw, stop)? }
+
+            let bad = roundtrip_close(proxy_port, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n")
+            let (c100, body_tail) = drive_chunked_100_client(proxy_port)
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let st = std.tasks.Task.join(move t_proxy)
+            (move bad, c100, move body_tail, move st)
+        }
+
+        assert bad_resp.starts_with("HTTP/1.1 400 Bad Request")
+        assert got_100
+        assert tail.contains("HTTP/1.1 200 OK")
+        assert tail.contains("5\r\necho:\r\n8\r\nbloodbal\r\n0\r\n\r\n")
+
+        let st = stats?
+        assert st.requests_completed == 1u64
+        assert st.requests_failed == 1u64
+    }
+}
+
+/// Mock app server returning X-Reproxy-File directives for `/ok` and `/escape`.
+priv fn run_reproxy_file_backend(raw_listener: i32, req_count: u64) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    for _ in 0u64..req_count {
+        let accepted = try std.sys.Net.accept(listener)
+        let .Ok(conn) = move accepted else { break }
+        let buf = std.bytes.Bytes.new()
+        let got = read_mock_req(conn, mut buf)
+        if got is .Some((head, wire, _)) {
+            let target = std.bytes.to_str(head.target.slice(wire)) ?? ""
+            let resp = if target == "/escape" {
+                "HTTP/1.1 200 OK\r\nX-Reproxy-File: /etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nX-Reproxy-File: /internal/media/sample.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            std.sys.Net.send(conn, std.bytes.of_str(resp)) ?? ()
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "end-to-end Perlbal X-Reproxy-File: sendfile 200, Range 206, 416, and mount escape denial" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let dir = std.r#test.TempDir.with_prefix("bloodbal-reproxy")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root_path = dir.path()
+        let sample_path = std.path.join(root_path, "sample.txt")
+        std.sys.write_text(sample_path, "0123456789abcdef")?
+
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"app\"\nallow_reproxy = true\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n[reproxy]\nmax_hops = 2\n[[reproxy.mounts]]\nprefix = \"/internal/media/\"\nroot_dir = \"$root_path\"\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let (r1, r2, r3, r4, stats) = scope {
+            let t_up = fork { run_reproxy_file_backend(up_raw, 4u64) }
+            let t_proxy = fork { run_proxy_raw(toml_cfg, proxy_raw, stop)? }
+
+            let a1 = roundtrip_close(proxy_port, "GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            let a2 = roundtrip_close(proxy_port, "GET /ok HTTP/1.1\r\nHost: a\r\nRange: bytes=4-9\r\nConnection: close\r\n\r\n")
+            let a3 = roundtrip_close(proxy_port, "GET /ok HTTP/1.1\r\nHost: a\r\nRange: bytes=99-120\r\nConnection: close\r\n\r\n")
+            let a4 = roundtrip_close(proxy_port, "GET /escape HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let st = std.tasks.Task.join(move t_proxy)
+            (move a1, move a2, move a3, move a4, move st)
+        }
+
+        assert r1.contains("HTTP/1.1 200 OK")
+        assert r1.contains("Accept-Ranges: bytes")
+        assert r1.ends_with("\r\n\r\n0123456789abcdef")
+        assert !r1.contains("X-Reproxy-File")
+
+        assert r2.contains("HTTP/1.1 206 Partial Content")
+        assert r2.contains("Content-Range: bytes 4-9/16")
+        assert r2.ends_with("\r\n\r\n456789")
+
+        assert r3.contains("HTTP/1.1 416 Range Not Satisfiable")
+        assert r3.contains("Content-Range: bytes */16")
+
+        assert r4.contains("HTTP/1.1 502 Bad Gateway")
+
+        let st = stats?
+        assert st.reproxy_files_served == 2u64
+    }
+}
+
+/// Mock app server returning X-Reproxy-URL (allowlisted internal storage vs SSRF metadata).
+priv fn run_reproxy_url_app(raw_listener: i32, storage_port: u16) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    for _ in 0u64..2u64 {
+        let accepted = try std.sys.Net.accept(listener)
+        let .Ok(conn) = move accepted else { break }
+        let buf = std.bytes.Bytes.new()
+        let got = read_mock_req(conn, mut buf)
+        if got is .Some((head, wire, _)) {
+            let target = std.bytes.to_str(head.target.slice(wire)) ?? ""
+            let resp = if target == "/ssrf" {
+                "HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nX-Reproxy-URL: http://127.0.0.1:$storage_port/blob/42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            std.sys.Net.send(conn, std.bytes.of_str(resp)) ?? ()
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+/// Mock internal storage node targeted by X-Reproxy-URL.
+priv fn run_storage_node(raw_listener: i32) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    let accepted = try std.sys.Net.accept(listener)
+    let .Ok(conn) = move accepted else { return }
+    defer { std.sys.Net.close_quiet(move conn) }
+    let buf = std.bytes.Bytes.new()
+    let got = read_mock_req(conn, mut buf)
+    if got is .Some((head, wire, _)) {
+        let target = std.bytes.to_str(head.target.slice(wire)) ?? ""
+        let payload = "stored:$target"
+        let resp = std.bytes.Bytes.new()
+        resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
+        resp.push_u64(payload.len())
+        resp.push_str("\r\nConnection: close\r\n\r\n")
+        resp.push_str(payload)
+        std.sys.Net.send(conn, resp.view_of()) ?? ()
+    }
+}
+
+test "end-to-end Perlbal X-Reproxy-URL fetches allowlisted internal storage and blocks SSRF" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (app_port, app_raw) = bind_ephemeral()?
+        let (store_port, store_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"app\"\nallow_reproxy = true\nbackends = [\"127.0.0.1:$app_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n[reproxy]\nmax_hops = 2\nallowed_hosts = [\"127.0.0.1:$store_port\"]\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let (r1, r2, stats) = scope {
+            let t_app = fork { run_reproxy_url_app(app_raw, store_port) }
+            let t_store = fork { run_storage_node(store_raw) }
+            let t_proxy = fork { run_proxy_raw(toml_cfg, proxy_raw, stop)? }
+
+            let a1 = roundtrip_close(proxy_port, "GET /download HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            let a2 = roundtrip_close(proxy_port, "GET /ssrf HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_app)
+            let _ = std.tasks.Task.join_ok(move t_store)
+            let st = std.tasks.Task.join(move t_proxy)
+            (move a1, move a2, move st)
+        }
+
+        assert r1.contains("HTTP/1.1 200 OK")
+        assert r1.ends_with("\r\n\r\nstored:/blob/42")
+        assert r2.contains("HTTP/1.1 502 Bad Gateway")
+
+        let st = stats?
+        assert st.reproxy_urls_served == 1u64
+    }
+}
+
+/// Mock Upgrade backend: replies 101 Switching Protocols then echoes one line prefixed with "pong:".
+priv fn run_upgrade_backend(raw_listener: i32) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    let accepted = try std.sys.Net.accept(listener)
+    let .Ok(conn) = move accepted else { return }
+    defer { std.sys.Net.close_quiet(move conn) }
+    let buf = std.bytes.Bytes.new()
+    let got = read_mock_req(conn, mut buf)
+    if got is .Some(_) {
+        std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raw-echo\r\n\r\n")) ?? ()
+        let tunnel_rx = std.bytes.Bytes.new()
+        let _ = read_until(conn, mut tunnel_rx, "\n")
+        let line = tunnel_rx.to_str() ?? ""
+        std.sys.Net.send(conn, std.bytes.of_str("pong:$line")) ?? ()
+    }
+}
+
+priv fn drive_upgrade_client(proxy_port: u16) -> (str, str) needs { std.sys.Net } {
+    let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)
+    let .Ok(cli) = move dialed else { return ("", "") }
+    defer { std.sys.Net.close_quiet(move cli) }
+
+    let _ = try std.sys.Net.send(cli, std.bytes.of_str("GET /tunnel HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: raw-echo\r\n\r\n"))
+    let rx = std.bytes.Bytes.new()
+    let _ = read_until(cli, mut rx, "\r\n\r\n")
+    let head_str = rx.to_str() ?? ""
+    let _ = try std.sys.Net.send(cli, std.bytes.of_str("ping-tunnel\n"))
+    let reply = read_all_str(cli)
+    (move head_str, move reply)
+}
+
+test "end-to-end blind 101 Switching Protocols upgrade tunnel (zero crypto)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"default\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"default\"\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let (head_str, reply, stats) = scope {
+            let t_up = fork { run_upgrade_backend(up_raw) }
+            let t_proxy = fork { run_proxy_raw(toml_cfg, proxy_raw, stop)? }
+
+            let (hs, rep) = drive_upgrade_client(proxy_port)
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let st = std.tasks.Task.join(move t_proxy)
+            (move hs, move rep, move st)
+        }
+
+        assert head_str.contains("HTTP/1.1 101 Switching Protocols")
+        assert head_str.contains("Upgrade: raw-echo")
+        assert reply == "pong:ping-tunnel\n"
+
+        let st = stats?
+        assert st.upgrades_tunneled == 1u64
+    }
+}
+
+priv fn run_proxy_with_admin_raw(
+    toml_cfg: str,
+    raw_listener: i32,
+    raw_admin: i32,
+    stop: std.sync.Atomic<bool>,
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+    let eng = try {
+        let cfg = proxy.Config.from_toml(toml_cfg)?
+        Engine.new(move cfg)?
+    } catch {
+        proxy.ConfigError { message } => fail std.sys.io(.Invalid, message)
+    }
+    let listener = std.os.from_raw(raw_listener)
+    let admin = std.os.from_raw(raw_admin)
+    eng.serve_with_admin(move listener, false, .Some(move admin), 500u64) { => stop.load(.Acquire) }?
+}
+
+priv fn run_tagged_backend(raw_listener: i32, tag: str, req_count: u64) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    for _ in 0u64..req_count {
+        let accepted = try std.sys.Net.accept(listener)
+        let .Ok(conn) = move accepted else { break }
+        let buf = std.bytes.Bytes.new()
+        let got = read_mock_req(conn, mut buf)
+        if got is .Some(_) {
+            let resp = std.bytes.Bytes.new()
+            resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
+            resp.push_u64(tag.len())
+            resp.push_str("\r\nConnection: close\r\n\r\n")
+            resp.push_str(tag)
+            std.sys.Net.send(conn, resp.view_of()) ?? ()
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "end-to-end Perlbal admin plane: /status, /pools, /metrics, live drain, undrain, and weight" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (b0_port, b0_raw) = bind_ephemeral()?
+        let (b1_port, b1_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+        let (admin_port, admin_raw) = bind_ephemeral()?
+
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\nadmin = \"127.0.0.1:$admin_port\"\n[[pools]]\nname = \"api\"\nbalance = \"round_robin\"\nbackends = [\"127.0.0.1:$b0_port\", \"127.0.0.1:$b1_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"api\"\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let (drain_res, hit1, hit2, pools_json, metrics_txt, weight_res, status_json, stats) = scope {
+            let t_b0 = fork { run_tagged_backend(b0_raw, "backend-0", 1u64) }
+            let t_b1 = fork { run_tagged_backend(b1_raw, "backend-1", 2u64) }
+            let t_proxy = fork { run_proxy_with_admin_raw(toml_cfg, proxy_raw, admin_raw, stop)? }
+
+            // Live drain backend 0 via admin API BEFORE traffic -> both requests must go to backend 1!
+            let dr = roundtrip_close(admin_port, "POST /pools/api/0/drain HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let h1 = roundtrip_close(proxy_port, "GET /1 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            let h2 = roundtrip_close(proxy_port, "GET /2 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+
+            let pj = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let mt = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+
+            // Undrain backend 0 and update its weight to 5 live
+            let _ = roundtrip_close(admin_port, "POST /pools/api/0/undrain HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let wr = roundtrip_close(admin_port, "POST /pools/api/0/weight/5 HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+
+            // Drain backend 1 so next request hits newly-undrained backend 0
+            let _ = roundtrip_close(admin_port, "POST /pools/api/1/drain HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let _ = roundtrip_close(proxy_port, "GET /3 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            let sj = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_b0)
+            let _ = std.tasks.Task.join_ok(move t_b1)
+            let st = std.tasks.Task.join(move t_proxy)
+            (move dr, move h1, move h2, move pj, move mt, move wr, move sj, move st)
+        }
+
+        assert drain_res.contains("200 OK") && drain_res.contains("\"draining\":true")
+        assert hit1.ends_with("\r\n\r\nbackend-1")
+        assert hit2.ends_with("\r\n\r\nbackend-1")
+        assert pools_json.contains("\"name\":\"api\"") && pools_json.contains("\"draining\":true")
+        assert metrics_txt.contains("bloodbal_requests_completed_total 2")
+        assert metrics_txt.contains("bloodbal_backend_draining{pool=\"api\",backend=\"127.0.0.1:$b0_port\"} 1")
+        assert weight_res.contains("\"weight\":5")
+        assert status_json.contains("\"requests_completed\":3")
+
+        let st = stats?
+        assert st.requests_completed == 3u64
+    }
+}
+
+priv fn run_proxy_with_reload_raw(
+    initial_toml: str,
+    reloaded_toml: str,
+    raw_listener: i32,
+    raw_admin: i32,
+    cmd: std.sync.Atomic<u64>,
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+    let eng = try {
+        let cfg = proxy.Config.from_toml(initial_toml)?
+        Engine.new(move cfg)?
+    } catch {
+        proxy.ConfigError { message } => fail std.sys.io(.Invalid, message)
+    }
+    let listener = std.os.from_raw(raw_listener)
+    let admin = std.os.from_raw(raw_admin)
+    eng.serve_with_control(move listener, false, .Some(move admin), 500u64) { =>
+        let c = cmd.swap(0u64, .AcqRel)
+        if c == 3u64 {
+            LoopAction.DrainAndStop
+        } else if c == 1u64 {
+            LoopAction.ReloadFailed
+        } else if c == 2u64 {
+            match try proxy.Config.from_toml(reloaded_toml) {
+                .Ok(next_cfg) => LoopAction.Reload { config: move next_cfg }
+                .Err(_) => LoopAction.ReloadFailed
+            }
+        } else {
+            LoopAction.Continue
+        }
+    }?
+}
+
+test "end-to-end live config hot-reload preserves backend state, updates routes, and tracks counters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (b0_port, b0_raw) = bind_ephemeral()?
+        let (b1_port, b1_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+        let (admin_port, admin_raw) = bind_ephemeral()?
+
+        let initial_toml = "listen = \"127.0.0.1:$proxy_port\"\nadmin = \"127.0.0.1:$admin_port\"\n[[pools]]\nname = \"api\"\nbalance = \"round_robin\"\nbackends = [\"127.0.0.1:$b0_port\", \"127.0.0.1:$b1_port\"]\n[[routes]]\npath_prefix = \"/v1\"\npool = \"api\"\n"
+        let reloaded_toml = "listen = \"127.0.0.1:$proxy_port\"\nadmin = \"127.0.0.1:$admin_port\"\n[[pools]]\nname = \"api\"\nbalance = \"round_robin\"\n[[pools.backends]]\naddr = \"127.0.0.1:$b0_port\"\nweight = 7\n[[pools.backends]]\naddr = \"127.0.0.1:$b1_port\"\nweight = 1\n[[pools]]\nname = \"v2\"\nbalance = \"round_robin\"\nbackends = [\"127.0.0.1:$b1_port\"]\n[[routes]]\npath_prefix = \"/v1\"\npool = \"api\"\n[[routes]]\npath_prefix = \"/v2\"\npool = \"v2\"\n"
+        let cmd = std.sync.Atomic.new(0u64)
+
+        let (r_v1, r_v2_before, r_v2_after, pools_after, status_after, metrics_after, stats) = scope {
+            let t_b0 = fork { run_tagged_backend(b0_raw, "backend-0", 1u64) }
+            let t_b1 = fork { run_tagged_backend(b1_raw, "backend-1", 1u64) }
+            let t_proxy = fork { run_proxy_with_reload_raw(initial_toml, reloaded_toml, proxy_raw, admin_raw, cmd)? }
+
+            // Drain backend 1 in pool `api` before reload and verify /v1 hits backend-0 and /v2 is 404.
+            let _ = roundtrip_close(admin_port, "POST /pools/api/1/drain HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let v1 = roundtrip_close(proxy_port, "GET /v1/hello HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            let v2_pre = roundtrip_close(proxy_port, "GET /v2/hello HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+
+            // 1. Trigger a failed reload and wait until admin reports reloads_failed == 1.
+            cmd.store(1u64, .Release)
+            let mut_ok = false
+            for _ in 0u64..80u64 {
+                let s = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+                if s.contains("\"reloads_failed\":1") {
+                    mut_ok = true
+                    break
+                }
+            }
+            assert mut_ok
+
+            // 2. Trigger a valid hot-reload adding `/v2` and updating `api` backend-0 weight to 7.
+            cmd.store(2u64, .Release)
+            let status_final = ""
+            for _ in 0u64..80u64 {
+                let s = roundtrip_close(admin_port, "GET /status HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+                if s.contains("\"reloads_succeeded\":1") {
+                    status_final = move s
+                    break
+                }
+            }
+
+            // 3. New route `/v2` now routes to backend-1, while `api[1]` preserved draining state.
+            let v2_post = roundtrip_close(proxy_port, "GET /v2/hello HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            let pa = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let ma = roundtrip_close(admin_port, "GET /metrics HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+
+            cmd.store(3u64, .Release)
+            let _ = std.tasks.Task.join_ok(move t_b0)
+            let _ = std.tasks.Task.join_ok(move t_b1)
+            let st = std.tasks.Task.join(move t_proxy)
+            (move v1, move v2_pre, move v2_post, move pa, move status_final, move ma, move st)
+        }
+
+        assert r_v1.ends_with("\r\n\r\nbackend-0")
+        assert r_v2_before.contains("404 Not Found")
+        assert r_v2_after.ends_with("\r\n\r\nbackend-1")
+        assert status_after.contains("\"reloads_succeeded\":1")
+        assert status_after.contains("\"reloads_failed\":1")
+        assert pools_after.contains("\"weight\":7")
+        assert pools_after.contains("\"draining\":true")
+        assert metrics_after.contains("bloodbal_config_reloads_succeeded_total 1")
+        assert metrics_after.contains("bloodbal_config_reloads_failed_total 1")
+
+        let st = stats?
+        assert st.reloads_succeeded == 1u64
+        assert st.reloads_failed == 1u64
+    }
+}
+
+priv fn run_interim_and_mf_backend(raw_listener: i32) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    // Handle 3 exchanges on persistent or fresh sockets:
+    // 1. /hints -> sends 103 Early Hints + 200 OK back-to-back (keep-alive)
+    // 2. /hints10 -> sends 103 Early Hints + 200 OK back-to-back (keep-alive)
+    // 3. OPTIONS /mf -> echoes received Max-Forwards header value
+    let served: u64 = 0u64
+    while served < 3u64 {
+        let accepted = try std.sys.Net.accept(listener)
+        let .Ok(conn) = move accepted else { break }
+        let buf = std.bytes.Bytes.new()
+        loop {
+            if served >= 3u64 { break }
+            let got = read_mock_req(conn, mut buf)
+            let .Some((head, raw_vec, _body)) = move got else { break }
+            let raw_slice = raw_vec.view_of()
+            let target = std.bytes.to_str(head.target.slice(raw_slice)) ?? "/"
+            if target == "/mf" {
+                let mf = match h1.find_header(head.headers, raw_slice, "max-forwards") {
+                    .Some(sp) => std.bytes.to_str(sp.slice(raw_slice)) ?? ""
+                    .None => "none"
+                }
+                let body = "mf=$mf"
+                let resp = std.bytes.Bytes.new()
+                resp.push_str("HTTP/1.1 200 OK\r\nContent-Length: ")
+                resp.push_u64(body.len())
+                resp.push_str("\r\nConnection: keep-alive\r\n\r\n")
+                resp.push_str(body)
+                std.sys.Net.send(conn, resp.view_of()) ?? ()
+            } else {
+                let combined = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload; as=style\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: keep-alive\r\n\r\nhints-ok"
+                std.sys.Net.send(conn, std.bytes.of_str(combined)) ?? ()
+            }
+            served = served + 1u64
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "end-to-end RFC 9110 interim 103 Early Hints and Max-Forwards decrement" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let (r11, r10, r_mf0, r_mf2, stats) = scope {
+            let t_up = fork { run_interim_and_mf_backend(up_raw) }
+            let t_proxy = fork { run_proxy_raw(toml_cfg, proxy_raw, stop)? }
+
+            // 1. HTTP/1.1 client receives 103 Early Hints followed by 200 OK
+            let resp11 = roundtrip_close(proxy_port, "GET /hints HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            // 2. HTTP/1.0 client MUST NOT receive 103 Early Hints, only final 200 OK
+            let resp10 = roundtrip_close(proxy_port, "GET /hints10 HTTP/1.0\r\n\r\n")
+            // 3. OPTIONS with Max-Forwards: 0 answered locally by proxy (never hits backend)
+            let resp_mf0 = roundtrip_close(proxy_port, "OPTIONS * HTTP/1.1\r\nHost: a\r\nMax-Forwards: 0\r\nConnection: close\r\n\r\n")
+            // 4. OPTIONS with Max-Forwards: 2 decremented to 1 upstream
+            let resp_mf2 = roundtrip_close(proxy_port, "OPTIONS /mf HTTP/1.1\r\nHost: a\r\nMax-Forwards: 2\r\nConnection: close\r\n\r\n")
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let st = std.tasks.Task.join(move t_proxy)
+            (move resp11, move resp10, move resp_mf0, move resp_mf2, move st)
+        }
+
+        assert r11.contains("HTTP/1.1 103 Early Hints")
+        assert r11.contains("Link: </style.css>; rel=preload; as=style")
+        assert r11.contains("HTTP/1.1 200 OK") && r11.ends_with("\r\n\r\nhints-ok")
+        assert !r10.contains("103 Early Hints")
+        assert r10.contains("HTTP/1.1 200 OK") && r10.ends_with("\r\n\r\nhints-ok")
+        assert r_mf0.contains("HTTP/1.1 200 OK") && r_mf0.contains("Allow:")
+        assert r_mf2.ends_with("\r\n\r\nmf=1")
+
+        let st = stats?
+        assert st.requests_completed == 4u64
+        assert st.pool_hits >= 2u64
+    }
+}

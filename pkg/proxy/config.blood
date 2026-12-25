@@ -1,0 +1,536 @@
+/// TOML and zero-config schema + strict safe-by-default validator for `bloodbal`.
+///
+/// Enforces ADR-0002 (loopback / `0o600` Unix bind default, explicit opt-in for non-loopback),
+/// ADR-0007 (reproxy allowlists and mount containment), and strict CIDR validation via `pkg/trie`.
+namespace proxy
+
+/// Downstream listener endpoint (TCP IPv4/IPv6 or Unix domain socket).
+@derive(Eq, Show)
+pub enum ListenAddr {
+    Tcp { addr: std.sys.SocketAddr }
+    Unix { path: str, mode: u32 = 384u32 }
+}
+
+/// Upstream backend endpoint (TCP IPv4/IPv6 or Unix domain socket).
+@derive(Eq, Show)
+pub enum BackendAddr {
+    Tcp { addr: std.sys.SocketAddr }
+    Unix { path: str }
+}
+
+/// Load-balancing algorithm for an upstream pool.
+@derive(Eq, Show, Copy)
+pub enum LoadBalance {
+    RoundRobin
+    LeastConn
+    Ewma
+}
+
+/// One upstream backend server inside a pool.
+@derive(Eq, Show)
+pub struct BackendConfig {
+    pub addr: BackendAddr
+    pub weight: u32 = 1u32
+    pub max_conns: u32 = 0u32
+}
+
+/// Upstream pool configuration (Perlbal-style pool + health & reproxy policy).
+@derive(Eq, Show)
+pub struct PoolConfig {
+    pub name: str
+    pub balance: LoadBalance = .RoundRobin
+    pub backends: Vec<BackendConfig>
+    pub max_failures: u32 = 3u32
+    pub eject_ms: u64 = 10_000u64
+    pub max_idle_per_backend: u32 = 32u32
+    pub idle_timeout_ms: u64 = 60_000u64
+    pub allow_reproxy: bool = false
+    pub retry_idempotent: bool = true
+}
+
+/// Route rule matching optional Host (exact or `*.suffix`) + path prefix -> upstream pool.
+@derive(Eq, Show)
+pub struct RouteConfig {
+    pub host: str = ""
+    pub path_prefix: str = "/"
+    pub pool: str
+    pub strip_prefix: bool = false
+}
+
+/// Named internal file mount root for `X-Reproxy-File` / `X-Accel-Redirect` (ADR-0007).
+@derive(Eq, Show)
+pub struct ReproxyMountConfig {
+    pub prefix: str
+    pub root_dir: str
+}
+
+/// Global reproxy policy (ADR-0007).
+@derive(Eq, Show)
+pub struct ReproxyConfig {
+    pub max_hops: u32 = 2u32
+    pub allowed_hosts: Vec<str> = []
+    pub allowed_cidrs: Vec<str> = []
+    pub mounts: Vec<ReproxyMountConfig> = []
+}
+
+/// Connection, buffering, spooling, and timeout budgets (ADR-0004).
+@derive(Eq, Show)
+pub struct LimitsConfig {
+    pub h1: h1.Limits = h1.Limits {}
+    pub max_connections: u32 = 4096u32
+    pub max_body_bytes: u64 = 10_485_760u64
+    pub buffer_threshold_bytes: u64 = 65_536u64
+    pub header_timeout_ms: u64 = 10_000u64
+    pub body_timeout_ms: u64 = 30_000u64
+    pub idle_timeout_ms: u64 = 60_000u64
+    pub upstream_connect_timeout_ms: u64 = 3_000u64
+    pub upstream_header_timeout_ms: u64 = 30_000u64
+}
+
+/// Top-level `bloodbal` configuration (constructed via TOML or zero-config CLI flags).
+@derive(Eq, Show)
+pub struct Config {
+    pub listen: ListenAddr
+    pub admin: Option<ListenAddr> = .None
+    pub allow_non_loopback: bool = false
+    pub pseudonym: str = "bloodbal"
+    pub proxy_protocol: bool = false
+    pub trusted_proxies: Vec<str> = []
+    pub allow_cidrs: Vec<str> = []
+    pub deny_cidrs: Vec<str> = []
+    pub pools: Vec<PoolConfig>
+    pub routes: Vec<RouteConfig>
+    pub reproxy: ReproxyConfig = ReproxyConfig {}
+    pub limits: LimitsConfig = LimitsConfig {}
+}
+
+/// Reason a TOML or CLI configuration was rejected.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+pub fn ConfigError.new(move message: str) -> ConfigError {
+    ConfigError { message: move message }
+}
+
+/// True if `addr` is strictly a loopback address (`127.0.0.0/8` or `::1`).
+pub fn is_loopback_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let oct = v4.octets()
+            oct[0] == 127u8
+        }
+        .V6(v6) => v6 == std.sys.Ipv6Addr.LOCALHOST
+    }
+}
+
+/// Parses a listen endpoint string: `"unix:/path/to.sock"` or `"127.0.0.1:8080"` / `"[::1]:8080"`.
+pub fn parse_listen_addr(spec: str, unix_mode: u32 = 384u32) -> ListenAddr from {} fails { ConfigError } {
+    if spec.starts_with("unix:") {
+        let p = spec.replace("unix:", "")
+        if p.is_empty() {
+            fail ConfigError.new("unix listen socket path must not be empty")
+        }
+        return .Unix { path: move p, mode: unix_mode }
+    }
+    let sa = try {
+        std.sys.SocketAddr.parse(spec)?
+    } catch {
+        std.Malformed { .. } => fail ConfigError.new("invalid TCP listen address: $spec"),
+    }
+    .Tcp { addr: sa }
+}
+
+/// Parses an upstream backend endpoint string: `"unix:/path/to.sock"` or `"127.0.0.1:3000"`.
+pub fn parse_backend_addr(spec: str) -> BackendAddr from {} fails { ConfigError } {
+    if spec.starts_with("unix:") {
+        let p = spec.replace("unix:", "")
+        if p.is_empty() {
+            fail ConfigError.new("unix backend socket path must not be empty")
+        }
+        return .Unix { path: move p }
+    }
+    let sa = try {
+        std.sys.SocketAddr.parse(spec)?
+    } catch {
+        std.Malformed { .. } => fail ConfigError.new("invalid TCP backend address: $spec"),
+    }
+    .Tcp { addr: sa }
+}
+
+/// Parses a load-balancing strategy name (`"round_robin"`, `"least_conn"`, `"ewma"`).
+pub fn parse_load_balance(s: str) -> LoadBalance fails { ConfigError } {
+    if s == "round_robin" || s == "rr" {
+        .RoundRobin
+    } else if s == "least_conn" || s == "least-conn" {
+        .LeastConn
+    } else if s == "ewma" {
+        .Ewma
+    } else {
+        fail ConfigError.new("unknown load balance strategy: $s")
+    }
+}
+
+/// Builds and validates a zero-config one-liner proxy configuration (`--listen` -> `--upstream`).
+pub fn Config.zero_config(
+    listen: str,
+    upstream: str,
+    allow_non_loopback: bool = false,
+) -> Config fails { ConfigError } {
+    let listen_addr = parse_listen_addr(listen)?
+    let backend_addr = parse_backend_addr(upstream)?
+    let cfg = Config {
+        listen: move listen_addr,
+        allow_non_loopback,
+        pools: [
+            PoolConfig {
+                name: "default",
+                backends: [BackendConfig { addr: move backend_addr }],
+            }
+        ],
+        routes: [
+            RouteConfig {
+                host: "",
+                path_prefix: "/",
+                pool: "default",
+                strip_prefix: false,
+            }
+        ],
+    }
+    Config.validate(cfg)?
+    cfg
+}
+
+/// Validates CIDR syntax for every entry in `cidrs`.
+priv fn validate_cidrs(label: str, cidrs: Vec<str>) fails { ConfigError } {
+    for i in 0u64..cidrs.len() {
+        let c = cidrs.get_view(i)
+        if c is .Some(text) {
+            try {
+                let _ = trie.IpNet.parse(text)?
+            } catch {
+                _ => fail ConfigError.new("invalid CIDR in $label: $text"),
+            }
+        }
+    }
+}
+
+/// Validates all security, routing, pool, and reproxy invariants on `config`.
+pub fn Config.validate(config: Config) fails { ConfigError } {
+    // ADR-0002: refuse non-loopback TCP binds unless explicitly enabled.
+    match config.listen {
+        .Tcp { addr } => {
+            if !config.allow_non_loopback && !is_loopback_ip(addr.ip()) {
+                fail ConfigError.new("refusing non-loopback listen address without allow_non_loopback = true")
+            }
+        }
+        .Unix { path, mode } => {
+            if path.is_empty() {
+                fail ConfigError.new("unix listen socket path must not be empty")
+            }
+            if mode > 511u32 {
+                fail ConfigError.new("unix socket mode must be <= 0o777")
+            }
+        }
+    }
+
+    // ADR-0002: Admin control plane MUST be loopback TCP or a Unix socket (never 0.0.0.0).
+    if config.admin is .Some(adm) {
+        match adm {
+            .Tcp { addr } => {
+                if !is_loopback_ip(addr.ip()) {
+                    fail ConfigError.new("admin listener must bind loopback TCP or a Unix socket")
+                }
+            }
+            .Unix { path, mode } => {
+                if path.is_empty() {
+                    fail ConfigError.new("unix admin socket path must not be empty")
+                }
+                if mode > 511u32 {
+                    fail ConfigError.new("unix admin socket mode must be <= 0o777")
+                }
+            }
+        }
+    }
+
+    if config.pseudonym.is_empty() || !h1.is_valid_header_value_str(config.pseudonym) {
+        fail ConfigError.new("invalid Via pseudonym")
+    }
+
+    validate_cidrs("trusted_proxies", config.trusted_proxies)?
+    validate_cidrs("allow_cidrs", config.allow_cidrs)?
+    validate_cidrs("deny_cidrs", config.deny_cidrs)?
+    validate_cidrs("reproxy.allowed_cidrs", config.reproxy.allowed_cidrs)?
+
+    // ADR-0002 / ADR-0006: PROXY protocol MUST be gated by trusted_proxies.
+    if config.proxy_protocol && config.trusted_proxies.is_empty() {
+        fail ConfigError.new("proxy_protocol = true requires non-empty trusted_proxies CIDRs")
+    }
+
+    if config.pools.is_empty() {
+        fail ConfigError.new("at least one upstream pool is required")
+    }
+
+    // Check unique pool names and non-empty backend lists.
+    for i in 0u64..config.pools.len() {
+        let p_opt = config.pools.get_view(i)
+        let .Some(p) = p_opt else { continue }
+        if p.name.is_empty() {
+            fail ConfigError.new("pool name must not be empty")
+        }
+        if p.backends.is_empty() {
+            fail ConfigError.new("pool '${p.name}' must have at least one backend")
+        }
+        for j in 0u64..i {
+            let prev = config.pools.get_view(j)
+            if prev is .Some(other) {
+                if other.name == p.name {
+                    fail ConfigError.new("duplicate pool name: ${p.name}")
+                }
+            }
+        }
+        for b_idx in 0u64..p.backends.len() {
+            let b_opt = p.backends.get_view(b_idx)
+            if b_opt is .Some(b) {
+                if b.weight == 0u32 {
+                    fail ConfigError.new("backend weight in pool '${p.name}' must be >= 1")
+                }
+            }
+        }
+    }
+
+    if config.routes.is_empty() {
+        fail ConfigError.new("at least one route is required")
+    }
+
+    // Verify every route has a valid path prefix and references a declared pool.
+    for i in 0u64..config.routes.len() {
+        let r_opt = config.routes.get_view(i)
+        let .Some(r) = r_opt else { continue }
+        if r.path_prefix.is_empty() || r.path_prefix.byte(0) != '/' {
+            fail ConfigError.new("route path_prefix must start with '/': ${r.path_prefix}")
+        }
+        let found = loop (k: u64 = 0) {
+            if k >= config.pools.len() { break false }
+            let pk = config.pools.get_view(k)
+            if pk is .Some(pool) {
+                if pool.name == r.pool { break true }
+            }
+            continue(k + 1)
+        }
+        if !found {
+            fail ConfigError.new("route references unknown pool: ${r.pool}")
+        }
+    }
+
+    // ADR-0007: Validate reproxy file mount prefixes.
+    for i in 0u64..config.reproxy.mounts.len() {
+        let m_opt = config.reproxy.mounts.get_view(i)
+        let .Some(m) = m_opt else { continue }
+        if m.prefix.is_empty() || m.prefix.byte(0) != '/' || m.prefix.contains("..") {
+            fail ConfigError.new("invalid reproxy mount prefix: ${m.prefix}")
+        }
+        if m.root_dir.is_empty() || m.root_dir.contains("..") {
+            fail ConfigError.new("invalid reproxy mount root_dir: ${m.root_dir}")
+        }
+    }
+}
+
+/// Helper: extracts an array of strings from a TOML table key (returns empty Vec when absent).
+priv fn toml_str_list(tbl: toml.Value, key: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let arr_opt = tbl.get_array(key)
+    let .Some(items) = arr_opt else { return out }
+    for i in 0u64..items.len() {
+        let it = items.get_view(i)
+        if it is .Some(val) {
+            match val {
+                .Str { v } => out.push(v.clone())
+                _ => fail ConfigError.new("expected string element in '$key'")
+            }
+        }
+    }
+    out
+}
+
+/// Helper: reads a non-negative integer from TOML key or returns `fallback`.
+priv fn toml_u64_or(tbl: toml.Value, key: str, fallback: u64) -> u64 fails { ConfigError } {
+    match tbl.get_int(key) {
+        .Some(v) => {
+            if v < 0i64 {
+                fail ConfigError.new("'$key' must be non-negative")
+            }
+            v.to_u64()
+        }
+        .None => fallback
+    }
+}
+
+/// Helper: reads a non-negative `u32` from TOML key or returns `fallback`.
+priv fn toml_u32_or(tbl: toml.Value, key: str, fallback: u32) -> u32 fails { ConfigError } {
+    let n = toml_u64_or(tbl, key, fallback.to_u64())?
+    if n > std.u32.MAX_U64 {
+        fail ConfigError.new("'$key' exceeds u32 maximum")
+    }
+    n.to_u32()
+}
+
+/// Parses a `Config` from TOML text and validates all invariants.
+pub fn Config.from_toml(text: str) -> Config fails { ConfigError } {
+    let doc = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail ConfigError.new("TOML error at $line:$col: $msg"),
+    }
+
+    let listen_str = doc.get_str("listen") ?? "127.0.0.1:8080"
+    let unix_mode = toml_u32_or(doc, "unix_mode", 384u32)?
+    let listen = parse_listen_addr(listen_str, unix_mode)?
+    let admin: Option<ListenAddr> = match doc.get_str("admin") {
+        .Some(adm_str) if !adm_str.is_empty() => .Some(parse_listen_addr(adm_str, 384u32)?)
+        _ => .None
+    }
+    let allow_non_loopback = doc.get_bool("allow_non_loopback") ?? false
+    let pseudonym = doc.get_str("pseudonym") ?? "bloodbal"
+    let proxy_protocol = doc.get_bool("proxy_protocol") ?? false
+    let trusted_proxies = toml_str_list(doc, "trusted_proxies")?
+    let allow_cidrs = toml_str_list(doc, "allow_cidrs")?
+    let deny_cidrs = toml_str_list(doc, "deny_cidrs")?
+
+    // Parse [[pools]]
+    let pools: Vec<PoolConfig> = []
+    if doc.get_array("pools") is .Some(pool_vals) {
+        for i in 0u64..pool_vals.len() {
+            let pv_opt = pool_vals.get_view(i)
+            let .Some(pv) = pv_opt else { continue }
+            let pname = pv.get_str("name") ?? ""
+            let bal_str = pv.get_str("balance") ?? "round_robin"
+            let balance = parse_load_balance(bal_str)?
+            let max_failures = toml_u32_or(pv, "max_failures", 3u32)?
+            let eject_ms = toml_u64_or(pv, "eject_ms", 10_000u64)?
+            let max_idle = toml_u32_or(pv, "max_idle_per_backend", 32u32)?
+            let idle_ms = toml_u64_or(pv, "idle_timeout_ms", 60_000u64)?
+            let allow_reproxy = pv.get_bool("allow_reproxy") ?? false
+            let retry_idempotent = pv.get_bool("retry_idempotent") ?? true
+
+            let backends: Vec<BackendConfig> = []
+            if pv.get_array("backends") is .Some(b_vals) {
+                for bv in move b_vals {
+                    match bv {
+                        .Str { v } => {
+                            let ba = parse_backend_addr(v)?
+                            backends.push(BackendConfig { addr: move ba })
+                        }
+                        _ => {
+                            let addr_str = bv.get_str("addr") ?? ""
+                            let ba = parse_backend_addr(addr_str)?
+                            let w = toml_u32_or(bv, "weight", 1u32)?
+                            let mc = toml_u32_or(bv, "max_conns", 0u32)?
+                            backends.push(BackendConfig { addr: move ba, weight: w, max_conns: mc })
+                        }
+                    }
+                }
+            }
+
+            pools.push(PoolConfig {
+                name: move pname,
+                balance,
+                backends: move backends,
+                max_failures,
+                eject_ms,
+                max_idle_per_backend: max_idle,
+                idle_timeout_ms: idle_ms,
+                allow_reproxy,
+                retry_idempotent,
+            })
+        }
+    }
+
+    // Parse [[routes]]
+    let routes: Vec<RouteConfig> = []
+    if doc.get_array("routes") is .Some(route_vals) {
+        for i in 0u64..route_vals.len() {
+            let rv_opt = route_vals.get_view(i)
+            let .Some(rv) = rv_opt else { continue }
+            let host = rv.get_str("host") ?? ""
+            let path_prefix = rv.get_str("path_prefix") ?? "/"
+            let pool = rv.get_str("pool") ?? ""
+            let strip_prefix = rv.get_bool("strip_prefix") ?? false
+            routes.push(RouteConfig {
+                host: move host,
+                path_prefix: move path_prefix,
+                pool: move pool,
+                strip_prefix,
+            })
+        }
+    }
+
+    // Parse optional [reproxy]
+    let reproxy = if doc.get_table("reproxy") is .Some(rt) {
+        let max_hops = toml_u32_or(rt, "max_hops", 2u32)?
+        let allowed_hosts = toml_str_list(rt, "allowed_hosts")?
+        let allowed_cidrs = toml_str_list(rt, "allowed_cidrs")?
+        let mounts: Vec<ReproxyMountConfig> = []
+        if rt.get_array("mounts") is .Some(m_vals) {
+            for i in 0u64..m_vals.len() {
+                let mv_opt = m_vals.get_view(i)
+                let .Some(mv) = mv_opt else { continue }
+                let prefix = mv.get_str("prefix") ?? ""
+                let root_dir = mv.get_str("root_dir") ?? ""
+                mounts.push(ReproxyMountConfig { prefix: move prefix, root_dir: move root_dir })
+            }
+        }
+        ReproxyConfig {
+            max_hops,
+            allowed_hosts: move allowed_hosts,
+            allowed_cidrs: move allowed_cidrs,
+            mounts: move mounts,
+        }
+    } else {
+        ReproxyConfig {}
+    }
+
+    // Parse optional [limits]
+    let limits = if doc.get_table("limits") is .Some(lt) {
+        let h1_lim = h1.Limits {
+            max_head_bytes: toml_u64_or(lt, "max_head_bytes", h1.DEFAULT_MAX_HEAD_BYTES)?,
+            max_headers: toml_u64_or(lt, "max_headers", h1.DEFAULT_MAX_HEADERS)?,
+            max_uri_bytes: toml_u64_or(lt, "max_uri_bytes", h1.DEFAULT_MAX_URI_BYTES)?,
+            max_chunk_ext_bytes: toml_u64_or(lt, "max_chunk_ext_bytes", h1.DEFAULT_MAX_CHUNK_EXT_BYTES)?,
+            max_trailers: toml_u64_or(lt, "max_trailers", h1.DEFAULT_MAX_TRAILERS)?,
+            max_trailer_bytes: toml_u64_or(lt, "max_trailer_bytes", h1.DEFAULT_MAX_TRAILER_BYTES)?,
+            allow_authority_form: lt.get_bool("allow_authority_form") ?? false,
+        }
+        LimitsConfig {
+            h1: h1_lim,
+            max_connections: toml_u32_or(lt, "max_connections", 4096u32)?,
+            max_body_bytes: toml_u64_or(lt, "max_body_bytes", 10_485_760u64)?,
+            buffer_threshold_bytes: toml_u64_or(lt, "buffer_threshold_bytes", 65_536u64)?,
+            header_timeout_ms: toml_u64_or(lt, "header_timeout_ms", 10_000u64)?,
+            body_timeout_ms: toml_u64_or(lt, "body_timeout_ms", 30_000u64)?,
+            idle_timeout_ms: toml_u64_or(lt, "idle_timeout_ms", 60_000u64)?,
+            upstream_connect_timeout_ms: toml_u64_or(lt, "upstream_connect_timeout_ms", 3_000u64)?,
+            upstream_header_timeout_ms: toml_u64_or(lt, "upstream_header_timeout_ms", 30_000u64)?,
+        }
+    } else {
+        LimitsConfig {}
+    }
+
+    let cfg = Config {
+        listen: move listen,
+        admin: move admin,
+        allow_non_loopback,
+        pseudonym: move pseudonym,
+        proxy_protocol,
+        trusted_proxies: move trusted_proxies,
+        allow_cidrs: move allow_cidrs,
+        deny_cidrs: move deny_cidrs,
+        pools: move pools,
+        routes: move routes,
+        reproxy: move reproxy,
+        limits: move limits,
+    }
+    Config.validate(cfg)?
+    cfg
+}

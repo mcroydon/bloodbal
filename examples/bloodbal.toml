@@ -1,0 +1,76 @@
+# bloodbal — Example Production-Style Configuration
+#
+# Deploy behind an audited TLS terminator (Caddy, Hitch, Envoy, HAProxy, ALB, Cloudflare)
+# or inside an encrypted mesh (WireGuard / Tailscale). Cleartext HTTP/1.1 only.
+
+# Downstream listener (loopback TCP or 0o600 Unix socket by default; see ADR-0002)
+listen = "127.0.0.1:8080"
+
+# Perlbal-style live admin control plane & Prometheus /metrics (loopback or Unix socket only)
+# Endpoints:
+#   GET  /status
+#   GET  /pools
+#   GET  /metrics
+#   POST /pools/<name>/<idx>/drain
+#   POST /pools/<name>/<idx>/undrain
+#   POST /pools/<name>/<idx>/weight/<w>
+admin = "127.0.0.1:9090"
+
+# RFC 9110 Via pseudonym
+pseudonym = "bloodbal"
+
+# Optional: accept HAProxy PROXY protocol v1/v2 ONLY from trusted_proxies CIDRs
+proxy_protocol = false
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
+# Optional peer CIDR allow/deny lists (deny takes precedence)
+# allow_cidrs = ["127.0.0.0/8", "10.0.0.0/8"]
+# deny_cidrs = ["10.99.0.0/16"]
+
+[[pools]]
+name = "api"
+balance = "ewma" # "round_robin" | "least_conn" | "ewma"
+allow_reproxy = true
+retry_idempotent = true
+max_failures = 3
+eject_ms = 10000
+max_idle_per_backend = 32
+idle_timeout_ms = 60000
+backends = [
+  { addr = "127.0.0.1:3001", weight = 3, max_conns = 256 },
+  { addr = "127.0.0.1:3002", weight = 1, max_conns = 256 },
+]
+
+[[pools]]
+name = "web"
+balance = "round_robin"
+backends = ["127.0.0.1:4000"]
+
+[[routes]]
+host = "api.example.local"
+path_prefix = "/v1"
+pool = "api"
+strip_prefix = true
+
+[[routes]]
+host = ""
+path_prefix = "/"
+pool = "web"
+
+[reproxy]
+max_hops = 2
+allowed_hosts = ["127.0.0.1:9000"]
+allowed_cidrs = []
+
+[[reproxy.mounts]]
+prefix = "/internal/media/"
+root_dir = "/tmp/bloodbal-media"
+
+[limits]
+max_connections = 4096
+max_body_bytes = 10485760
+header_timeout_ms = 10000
+body_timeout_ms = 30000
+idle_timeout_ms = 60000
+upstream_connect_timeout_ms = 3000
+upstream_header_timeout_ms = 30000

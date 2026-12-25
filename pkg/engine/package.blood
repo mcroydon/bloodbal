@@ -1,0 +1,10 @@
+Package {
+    name: "engine"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
+    deps: [
+        Dep { name: "h1" }
+        Dep { name: "proxy" }
+    ]
+}

@@ -1,0 +1,91 @@
+/// Pluggable transport engine and peer-identity service boundaries (ADR-0001, ADR-0006).
+///
+/// Pure sans-I/O (`caps: []`, zero `unsafe`). Decouples `pkg/proxy`'s routing, pool,
+/// reproxy, and control-plane logic from the concrete I/O engine (`pkg/engine` today,
+/// or a future `pkg/http`-backed engine layer).
+namespace proxy
+
+/// Resolved downstream peer identity for ACLs, `trusted_proxies`, and `Forwarded` headers.
+@derive(Eq, Show, Copy)
+pub enum PeerIdentity {
+    Tcp { addr: std.sys.SocketAddr }
+    Unix { uid: u32, gid: u32, pid: Option<i32> }
+    Unknown
+}
+
+/// Returns the IP address of `p` when it represents a TCP peer.
+pub fn PeerIdentity.ip(p: PeerIdentity) -> Option<std.sys.IpAddr> {
+    match p {
+        .Tcp { addr } => .Some(addr.ip())
+        .Unix { uid: _, gid: _, pid: _ } | .Unknown => .None
+    }
+}
+
+/// Formats the peer address for RFC 7239 `Forwarded` / `X-Forwarded-For` (`""` if non-TCP).
+pub fn PeerIdentity.ip_text(p: PeerIdentity) -> str {
+    match p {
+        .Tcp { addr } => addr.ip().text()
+        .Unix { uid: _, gid: _, pid: _ } | .Unknown => ""
+    }
+}
+
+/// Failure modes reported by an upstream transport attempt, used by `UpstreamPool` to
+/// decide passive health ejection and safe idempotent retries.
+@derive(Eq, Show, Copy)
+pub enum UpstreamError {
+    /// Could not establish TCP/Unix connection before any bytes were sent.
+    ConnectFailed
+    /// Connection establishment timed out before any bytes were sent.
+    ConnectTimeout
+    /// A reused pooled keep-alive socket closed/reset before any response bytes arrived.
+    StaleConnection
+    /// Upstream timed out waiting for response headers.
+    HeaderTimeout
+    /// Upstream closed/reset mid-response after headers were already sent downstream.
+    ResetMidBody
+    /// Upstream sent a malformed or smuggling-ambiguous HTTP/1.1 response.
+    BadResponse
+    /// No healthy, non-draining backend had capacity.
+    PoolExhausted
+    /// Downstream client disconnected or cancelled the exchange.
+    ClientAborted
+}
+
+/// Maps `err` to the canonical RFC 9110 gateway error status code.
+pub fn UpstreamError.http_status(err: UpstreamError) -> u16 {
+    match err {
+        .ConnectTimeout | .HeaderTimeout => 504u16
+        .PoolExhausted => 503u16
+        .ClientAborted => 499u16
+        _ => 502u16
+    }
+}
+
+/// Capability-isolated peer lookup seam (ADR-0006): live Unix/TCP adapters implement this
+/// outside `pkg/proxy`, while deterministic tests provide `PeerInfo.Fixed`.
+pub shareable service PeerInfo {
+    fn peer_identity(fd: i32) -> PeerIdentity;
+}
+
+/// Deterministic test layer returning a fixed `PeerIdentity` for any descriptor.
+pub layer PeerInfo.Fixed(identity: PeerIdentity): PeerInfo {
+    fn peer_identity(_fd: i32) -> PeerIdentity {
+        identity
+    }
+}
+
+/// Capabilities reported by a pluggable HTTP proxy transport engine (ADR-0001).
+@derive(Eq, Show, Copy)
+pub struct EngineCaps {
+    pub supports_http11: bool = true
+    pub supports_http2: bool = false
+    pub supports_sendfile: bool = true
+    pub supports_upgrade_splice: bool = true
+    pub supports_proxy_protocol: bool = true
+}
+
+/// Service describing the active transport engine (standalone `pkg/engine` or future `pkg/http`).
+pub shareable service TransportMeta {
+    fn engine_name() -> str;
+    fn capabilities() -> EngineCaps;
+}

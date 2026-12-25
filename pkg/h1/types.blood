@@ -1,0 +1,280 @@
+/// Core RFC 9110 / RFC 9112 HTTP/1.1 types, budgets, and error classifications.
+///
+/// Pure sans-I/O (`caps: []`, zero `unsafe`). All spans index into a caller-owned
+/// `[u8]` buffer with explicit bounds guards so untrusted wire bytes never trap.
+namespace h1
+
+/// Default maximum total HTTP/1.1 message head size (start-line + headers + CRLFCRLF).
+pub const DEFAULT_MAX_HEAD_BYTES: u64 = 16_384
+
+/// Default maximum number of header fields in one HTTP/1.1 message head.
+pub const DEFAULT_MAX_HEADERS: u64 = 64
+
+/// Default maximum length in bytes of the request-target (URI).
+pub const DEFAULT_MAX_URI_BYTES: u64 = 8_192
+
+/// Default maximum length in bytes of a single chunk-ext section (RFC 9112 §7.1.1).
+pub const DEFAULT_MAX_CHUNK_EXT_BYTES: u64 = 1_024
+
+/// Default maximum number of trailer fields in a chunked body.
+pub const DEFAULT_MAX_TRAILERS: u64 = 32
+
+/// Default maximum total bytes allowed in a chunked trailer section.
+pub const DEFAULT_MAX_TRAILER_BYTES: u64 = 8_192
+
+/// Hard bounds applied while parsing untrusted HTTP/1.1 wire bytes (ADR-0004).
+@derive(Eq, Show, Copy)
+pub struct Limits {
+    pub max_head_bytes: u64 = DEFAULT_MAX_HEAD_BYTES
+    pub max_headers: u64 = DEFAULT_MAX_HEADERS
+    pub max_uri_bytes: u64 = DEFAULT_MAX_URI_BYTES
+    pub max_chunk_ext_bytes: u64 = DEFAULT_MAX_CHUNK_EXT_BYTES
+    pub max_trailers: u64 = DEFAULT_MAX_TRAILERS
+    pub max_trailer_bytes: u64 = DEFAULT_MAX_TRAILER_BYTES
+    pub allow_authority_form: bool = false
+}
+
+/// Returns the default strict RFC 9112 parser limits.
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+/// Half-open byte range `[start, end)` inside a caller-owned `[u8]` buffer.
+@derive(Eq, Show, Copy)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+pub fn Span.empty() -> Span {
+    Span { start: 0, end: 0 }
+}
+
+/// Number of bytes covered by `s` (`0` if `end <= start`).
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0 }
+}
+
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrows `buf[s.start..s.end]` safely without trapping if `s` is out of range.
+pub fn Span.slice(s: Span, buf: [u8]) -> [u8] from { buf } {
+    if s.start <= s.end && s.end <= buf.len() {
+        buf[s.start..s.end]
+    } else {
+        buf[0..0]
+    }
+}
+
+/// Supported HTTP/1.x protocol versions (RFC 9112 §2.3).
+@derive(Eq, Show, Copy)
+pub enum Version {
+    Http10
+    Http11
+}
+
+/// Canonical wire representation of `v`.
+pub fn Version.as_str(v: Version) -> str {
+    match v {
+        .Http10 => "HTTP/1.0"
+        .Http11 => "HTTP/1.1"
+    }
+}
+
+/// Standard HTTP methods (RFC 9110 §9) plus `.Custom` for valid extension tokens.
+@derive(Eq, Show, Copy)
+pub enum Method {
+    Get
+    Head
+    Post
+    Put
+    Delete
+    Connect
+    Options
+    Trace
+    Patch
+    Custom
+}
+
+/// Classifies a validated method token byte slice into `Method`.
+pub fn Method.from_bytes(b: [u8]) -> Method {
+    let n = b.len()
+    if n == 3 {
+        if b[0] == 'G' && b[1] == 'E' && b[2] == 'T' { return .Get }
+        if b[0] == 'P' && b[1] == 'U' && b[2] == 'T' { return .Put }
+    } else if n == 4 {
+        if b[0] == 'H' && b[1] == 'E' && b[2] == 'A' && b[3] == 'D' { return .Head }
+        if b[0] == 'P' && b[1] == 'O' && b[2] == 'S' && b[3] == 'T' { return .Post }
+    } else if n == 5 {
+        if b[0] == 'P' && b[1] == 'A' && b[2] == 'T' && b[3] == 'C' && b[4] == 'H' { return .Patch }
+        if b[0] == 'T' && b[1] == 'R' && b[2] == 'A' && b[3] == 'C' && b[4] == 'E' { return .Trace }
+    } else if n == 6 {
+        if b[0] == 'D' && b[1] == 'E' && b[2] == 'L' && b[3] == 'E' && b[4] == 'T' && b[5] == 'E' { return .Delete }
+    } else if n == 7 {
+        if b[0] == 'O' && b[1] == 'P' && b[2] == 'T' && b[3] == 'I' && b[4] == 'O' && b[5] == 'N' && b[6] == 'S' { return .Options }
+        if b[0] == 'C' && b[1] == 'O' && b[2] == 'N' && b[3] == 'N' && b[4] == 'E' && b[5] == 'C' && b[6] == 'T' { return .Connect }
+    }
+    .Custom
+}
+
+/// RFC 9110 §9.2.1 safe methods (read-only semantics).
+pub fn Method.is_safe(m: Method) -> bool {
+    match m {
+        .Get | .Head | .Options | .Trace => true
+        _ => false
+    }
+}
+
+/// RFC 9110 §9.2.2 idempotent methods (eligible for stale-connection retry).
+pub fn Method.is_idempotent(m: Method) -> bool {
+    match m {
+        .Get | .Head | .Put | .Delete | .Options | .Trace => true
+        _ => false
+    }
+}
+
+/// RFC 9112 §3.2 request-target syntactic forms.
+@derive(Eq, Show, Copy)
+pub enum TargetForm {
+    Origin
+    Absolute
+    Asterisk
+    Authority
+}
+
+/// RFC 9112 §6.3 resolved message body framing.
+@derive(Eq, Show, Copy)
+pub enum BodyFraming {
+    None
+    ContentLength { len: u64 }
+    Chunked
+    UntilEof
+}
+
+/// One header field referenced as spans into the raw wire buffer (zero-copy).
+@derive(Eq, Show, Copy)
+pub struct Header {
+    pub name: Span
+    pub value: Span
+}
+
+/// One owned header field, used for proxy-injected or transformed headers.
+@derive(Eq, Show)
+pub struct OwnedHeader {
+    pub name: str
+    pub value: str
+}
+
+pub fn OwnedHeader.new(move name: str, move value: str) -> OwnedHeader {
+    OwnedHeader { name: move name, value: move value }
+}
+
+/// Exact reason an HTTP/1.1 wire message or chunk was rejected.
+@derive(Eq, Show, Copy)
+pub enum ParseErrorKind {
+    InvalidStartLine
+    InvalidMethod
+    InvalidTarget
+    UnsupportedTargetForm
+    InvalidVersion
+    UnsupportedVersion
+    InvalidStatusCode
+    BareLineEnding
+    ObsFold
+    InvalidHeaderName
+    InvalidHeaderValue
+    HeadTooLarge
+    UriTooLong
+    TooManyHeaders
+    MissingHost
+    DuplicateHost
+    InvalidHost
+    HostAuthorityMismatch
+    ConflictingFraming
+    DuplicateContentLength
+    InvalidContentLength
+    UnsupportedTransferEncoding
+    TransferEncodingInHttp10
+    UnsupportedExpectation
+    InvalidChunkSize
+    ChunkSizeOverflow
+    ChunkExtTooLarge
+    InvalidChunkTerminator
+    TooManyTrailers
+    TrailersTooLarge
+}
+
+/// Wire parse rejection carrying the error kind and offending byte offset.
+@derive(Eq, Show, Copy)
+pub struct ParseError {
+    pub kind: ParseErrorKind
+    pub offset: u64
+}
+
+pub fn ParseError.new(kind: ParseErrorKind, offset: u64) -> ParseError {
+    ParseError { kind, offset }
+}
+
+/// Canonical HTTP status code to return to a client on `e` (RFC 9110 / RFC 9112).
+pub fn ParseError.http_status(e: ParseError) -> u16 {
+    match e.kind {
+        .UriTooLong => 414u16
+        .UnsupportedExpectation => 417u16
+        .HeadTooLarge | .TooManyHeaders => 431u16
+        .UnsupportedTransferEncoding => 501u16
+        .UnsupportedVersion => 505u16
+        _ => 400u16
+    }
+}
+
+/// Validated HTTP/1.1 request head (spans reference the caller's wire buffer).
+@derive(Eq, Show)
+pub struct RequestHead {
+    pub method: Method
+    pub method_span: Span
+    pub target: Span
+    pub target_form: TargetForm
+    pub version: Version
+    pub headers: Vec<Header>
+    pub host: Option<Span>
+    pub framing: BodyFraming
+    pub keep_alive: bool
+    pub expects_continue: bool
+    pub has_upgrade: bool
+    pub head_len: u64
+}
+
+/// Validated HTTP/1.1 response head (spans reference the caller's wire buffer).
+@derive(Eq, Show)
+pub struct ResponseHead {
+    pub version: Version
+    pub status: u16
+    pub reason: Span
+    pub headers: Vec<Header>
+    pub framing: BodyFraming
+    pub keep_alive: bool
+    pub is_upgrade: bool
+    pub head_len: u64
+}
+
+/// Result of attempting to parse an HTTP/1.1 request head from a buffer prefix.
+@derive(Eq, Show)
+pub enum RequestParse {
+    Complete { head: RequestHead }
+    Incomplete
+    Error { err: ParseError }
+}
+
+/// Result of attempting to parse an HTTP/1.1 response head from a buffer prefix.
+@derive(Eq, Show)
+pub enum ResponseParse {
+    Complete { head: ResponseHead }
+    Incomplete
+    Error { err: ParseError }
+}

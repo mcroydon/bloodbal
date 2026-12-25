@@ -1,0 +1,709 @@
+/// Strict zero-copy RFC 9112 / RFC 9110 HTTP/1.1 request and response head parser.
+///
+/// Design invariants (ADR-0003, ADR-0004):
+/// - Every line MUST terminate with exact CRLF (`\r\n`); bare `\r` or `\n` fails `BareLineEnding`.
+/// - `obs-fold` (header line starting with SP or HTAB) fails `ObsFold`.
+/// - Whitespace between `field-name` and `:` fails `InvalidHeaderName`.
+/// - `Transfer-Encoding` + `Content-Length` together fails `ConflictingFraming`.
+/// - Multiple `Content-Length` headers fail `DuplicateContentLength`.
+/// - `Transfer-Encoding` accepts ONLY exact `chunked` (case-insensitive); anything else fails.
+/// - Zero runtime traps on arbitrary input bytes (all indexing guarded, checked arithmetic).
+namespace h1
+
+/// RFC 9110 §5.6.2 token character (`tchar`).
+pub fn is_tchar(b: u8) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+        true
+    } else {
+        b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+            || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`'
+            || b == '|' || b == '~'
+    }
+}
+
+/// RFC 5234 visible ASCII character (`VCHAR`, `0x21..=0x7E`).
+pub fn is_vchar(b: u8) -> bool {
+    b >= 0x21u8 && b <= 0x7Eu8
+}
+
+/// RFC 9110 §5.6.3 optional whitespace (`OWS`: SP or HTAB).
+pub fn is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// RFC 9110 §5.5 permitted `field-value` octet (`HTAB`, `SP`, `VCHAR`, or `obs-text` `0x80..=0xFF`).
+/// Strictly forbids NUL (`0x00`), bare CR/LF, all other CTLs (`0x01..=0x08`, `0x0A..=0x1F`), and DEL (`0x7F`).
+pub fn is_field_value_byte(b: u8) -> bool {
+    b == '\t' || (b >= 0x20u8 && b <= 0x7Eu8) || b >= 0x80u8
+}
+
+/// Lowercases an ASCII uppercase letter; leaves all other bytes unchanged.
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Constant-allocation ASCII case-insensitive equality between two byte slices.
+pub fn eq_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// ASCII case-insensitive equality between a raw wire slice `a` and a literal `str` `b`.
+pub fn eq_ignore_ascii_case_str(a: [u8], b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if ascii_lower(a[i]) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a strict non-empty ASCII decimal `u64` (digits `0`..`9` only; no sign, no whitespace, no overflow).
+pub fn parse_u64_decimal_strict(b: [u8]) -> Option<u64> {
+    let n = b.len()
+    if n == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0u64..n {
+        let ch = b[i]
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+        let d = (ch - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Parses a strict non-empty ASCII hexadecimal `u64` (hex digits only; no sign, no prefix, no overflow).
+pub fn parse_u64_hex_strict(b: [u8]) -> Option<u64> {
+    let n = b.len()
+    if n == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0u64..n {
+        let ch = b[i]
+        let d: u64 = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u64()
+        } else if ch >= 'a' && ch <= 'f' {
+            (ch - 'a').to_u64() + 10u64
+        } else if ch >= 'A' && ch <= 'F' {
+            (ch - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / 16u64 {
+            return .None
+        }
+        acc = acc * 16u64 + d
+    }
+    .Some(acc)
+}
+
+/// Checks whether a comma-separated header value (e.g. `Connection`) contains `token` (ASCII CI).
+pub fn header_has_token(value: [u8], token: str) -> bool {
+    let n = value.len()
+    loop (pos: u64 = 0) {
+        if pos >= n {
+            break false
+        }
+        let comma = loop (i: u64 = pos) {
+            if i >= n || value[i] == ',' { break i }
+            continue(i + 1)
+        }
+        let start = loop (i: u64 = pos) {
+            if i >= comma || !is_ows(value[i]) { break i }
+            continue(i + 1)
+        }
+        let end = loop (i: u64 = comma) {
+            if i <= start || !is_ows(value[i - 1]) { break i }
+            continue(i - 1)
+        }
+        if end > start && eq_ignore_ascii_case_str(value[start..end], token) {
+            break true
+        }
+        if comma >= n {
+            break false
+        }
+        continue(comma + 1)
+    }
+}
+
+/// Outcome of scanning one CRLF-terminated line starting at `start`.
+@derive(Copy)
+priv enum LineScan {
+    Found { line_end: u64, next: u64 }
+    NeedMore
+    Bad { err: ParseError }
+}
+
+/// Scans for the next `\r\n` starting at `start`, enforcing `max_end` and rejecting bare `\r` or `\n`.
+priv fn scan_crlf_line(buf: [u8], start: u64, max_end: u64) -> LineScan {
+    let n = buf.len()
+    let cap = if n < max_end { n } else { max_end }
+    loop (i: u64 = start) {
+        if i >= cap {
+            if cap < n {
+                break .Bad { err: ParseError.new(.HeadTooLarge, max_end) }
+            }
+            if n >= max_end {
+                break .Bad { err: ParseError.new(.HeadTooLarge, max_end) }
+            }
+            break .NeedMore
+        }
+        let b = buf[i]
+        if b == '\n' {
+            break .Bad { err: ParseError.new(.BareLineEnding, i) }
+        }
+        if b == '\r' {
+            if i + 1 >= n {
+                if i + 1 >= max_end {
+                    break .Bad { err: ParseError.new(.HeadTooLarge, max_end) }
+                }
+                break .NeedMore
+            }
+            if i + 1 >= max_end {
+                break .Bad { err: ParseError.new(.HeadTooLarge, max_end) }
+            }
+            if buf[i + 1] != '\n' {
+                break .Bad { err: ParseError.new(.BareLineEnding, i) }
+            }
+            break .Found { line_end: i, next: i + 2 }
+        }
+        continue(i + 1)
+    }
+}
+
+/// Parses `HTTP/1.0` or `HTTP/1.1` from `b`; differentiates invalid syntax vs unsupported version.
+priv fn parse_version(b: [u8], offset: u64) -> Result<Version, ParseError> {
+    if b.len() != 8 {
+        return .Err(ParseError.new(.InvalidVersion, offset))
+    }
+    if b[0] != 'H' || b[1] != 'T' || b[2] != 'T' || b[3] != 'P' || b[4] != '/' || b[6] != '.' {
+        return .Err(ParseError.new(.InvalidVersion, offset))
+    }
+    let maj = b[5]
+    let min = b[7]
+    if maj < '0' || maj > '9' || min < '0' || min > '9' {
+        return .Err(ParseError.new(.InvalidVersion, offset))
+    }
+    if maj == '1' && min == '1' {
+        .Ok(.Http11)
+    } else if maj == '1' && min == '0' {
+        .Ok(.Http10)
+    } else {
+        .Err(ParseError.new(.UnsupportedVersion, offset))
+    }
+}
+
+/// Validates and classifies a request-target per RFC 9112 §3.2.
+priv fn classify_target(target: [u8], method: Method, offset: u64, allow_authority: bool) -> Result<TargetForm, ParseError> {
+    let n = target.len()
+    if n == 0 {
+        return .Err(ParseError.new(.InvalidTarget, offset))
+    }
+    // Every byte in request-target must be VCHAR and never '#' fragment (RFC 9112 §3.2).
+    for i in 0u64..n {
+        if !is_vchar(target[i]) || target[i] == '#' {
+            return .Err(ParseError.new(.InvalidTarget, offset + i))
+        }
+    }
+    // origin-form: starts with '/'
+    if target[0] == '/' {
+        return .Ok(.Origin)
+    }
+    // asterisk-form: exact "*" (valid for OPTIONS)
+    if n == 1 && target[0] == '*' {
+        if method == .Options {
+            return .Ok(.Asterisk)
+        }
+        return .Err(ParseError.new(.UnsupportedTargetForm, offset))
+    }
+    // absolute-form: starts with `http://` (case-insensitive) and has non-empty authority
+    if n >= 8
+        && ascii_lower(target[0]) == 'h'
+        && ascii_lower(target[1]) == 't'
+        && ascii_lower(target[2]) == 't'
+        && ascii_lower(target[3]) == 'p'
+        && target[4] == ':'
+        && target[5] == '/'
+        && target[6] == '/'
+    {
+        if target[7] == '/' {
+            return .Err(ParseError.new(.InvalidTarget, offset + 7))
+        }
+        return .Ok(.Absolute)
+    }
+    // authority-form: only for CONNECT (or explicit opt-in)
+    if method == .Connect || allow_authority {
+        return .Ok(.Authority)
+    }
+    .Err(ParseError.new(.UnsupportedTargetForm, offset))
+}
+
+/// Extracts the `[start, end)` authority span from an `http://authority...` absolute-form target.
+priv fn extract_absolute_authority(target: [u8]) -> Span {
+    let n = target.len()
+    let end = loop (i: u64 = 7u64) {
+        if i >= n || target[i] == '/' || target[i] == '?' || target[i] == '#' {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    Span.new(7u64, end)
+}
+
+/// Validates an HTTP `Host` header value (`uri-host [ ":" port ]`, RFC 9110 §7.2).
+/// Rejects empty values, whitespace, path slashes, `@` userinfo, control bytes, or invalid ports.
+pub fn is_valid_host_value(b: [u8]) -> bool {
+    let n = b.len()
+    if n == 0 {
+        return false
+    }
+    // Reject obvious injection characters everywhere.
+    for i in 0u64..n {
+        let c = b[i]
+        if !is_vchar(c) || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+            return false
+        }
+    }
+    // IPv6 literal: `[...]` optionally followed by `:port`
+    if b[0] == '[' {
+        let close = loop (i: u64 = 1) {
+            if i >= n { break n }
+            if b[i] == ']' { break i }
+            continue(i + 1)
+        }
+        if close >= n || close <= 1 {
+            return false
+        }
+        if close + 1 == n {
+            return true
+        }
+        if b[close + 1] != ':' {
+            return false
+        }
+        return is_valid_port_bytes(b[close + 2..n])
+    }
+    // Reg-name or IPv4 optionally followed by `:port`
+    let colon = loop (i: u64 = 0) {
+        if i >= n { break n }
+        if b[i] == ':' { break i }
+        continue(i + 1)
+    }
+    if colon == 0 {
+        return false
+    }
+    if colon < n {
+        return is_valid_port_bytes(b[colon + 1..n])
+    }
+    true
+}
+
+priv fn is_valid_port_bytes(b: [u8]) -> bool {
+    if b.is_empty() || b.len() > 5 {
+        return false
+    }
+    match parse_u64_decimal_strict(b) {
+        .Some(p) => p <= 65535u64
+        .None => false
+    }
+}
+
+/// Accumulated semantic state extracted while scanning header lines.
+priv struct HeaderScanState {
+    headers: Vec<Header>
+    host: Option<Span>
+    content_length: Option<u64>
+    has_transfer_encoding: bool
+    conn_close: bool
+    conn_keep_alive: bool
+    conn_upgrade: bool
+    expects_continue: bool
+    head_end: u64
+}
+
+priv enum HeadersParse {
+    Complete { state: HeaderScanState }
+    Incomplete
+    Error { err: ParseError }
+}
+
+/// Parses `*(field-line CRLF) CRLF` starting at `start`, enforcing RFC 9112 §5 & §6.3.
+priv fn parse_headers(buf: [u8], start: u64, limits: Limits, is_request: bool) -> HeadersParse {
+    let headers: Vec<Header> = []
+    let host: Option<Span> = .None
+    let content_length: Option<u64> = .None
+    let has_te = false
+    let conn_close = false
+    let conn_keep_alive = false
+    let conn_upgrade = false
+    let expects_continue = false
+
+    loop (pos: u64 = start) {
+        let line = scan_crlf_line(buf, pos, limits.max_head_bytes)
+        match line {
+            .NeedMore => break .Incomplete
+            .Bad { err } => break .Error { err }
+            .Found { line_end, next } => {
+                // Empty line marks end of header section.
+                if line_end == pos {
+                    break .Complete {
+                        state: HeaderScanState {
+                            headers: move headers,
+                            host,
+                            content_length,
+                            has_transfer_encoding: has_te,
+                            conn_close,
+                            conn_keep_alive,
+                            conn_upgrade,
+                            expects_continue,
+                            head_end: next,
+                        }
+                    }
+                }
+                // RFC 9112 §5.2: Reject obs-fold (header line starting with SP or HTAB).
+                if is_ows(buf[pos]) {
+                    break .Error { err: ParseError.new(.ObsFold, pos) }
+                }
+                if headers.len() >= limits.max_headers {
+                    break .Error { err: ParseError.new(.TooManyHeaders, pos) }
+                }
+                // Find ':' — every preceding byte must be `tchar` (RFC 9112 §5.1 forbids whitespace before ':').
+                let colon = loop (i: u64 = pos) {
+                    if i >= line_end { break line_end }
+                    if buf[i] == ':' { break i }
+                    continue(i + 1)
+                }
+                if colon == pos || colon >= line_end {
+                    break .Error { err: ParseError.new(.InvalidHeaderName, pos) }
+                }
+                let bad_name = loop (i: u64 = pos) {
+                    if i >= colon { break line_end }
+                    if !is_tchar(buf[i]) { break i }
+                    continue(i + 1)
+                }
+                if bad_name < line_end {
+                    break .Error { err: ParseError.new(.InvalidHeaderName, bad_name) }
+                }
+                let name_span = Span.new(pos, colon)
+
+                // Trim OWS around field-value and verify all bytes are legal RFC 9110 §5.5 octets.
+                let val_start = loop (i: u64 = colon + 1) {
+                    if i >= line_end || !is_ows(buf[i]) { break i }
+                    continue(i + 1)
+                }
+                let val_end = loop (i: u64 = line_end) {
+                    if i <= val_start || !is_ows(buf[i - 1]) { break i }
+                    continue(i - 1)
+                }
+                let bad_val = loop (i: u64 = val_start) {
+                    if i >= val_end { break line_end }
+                    if !is_field_value_byte(buf[i]) { break i }
+                    continue(i + 1)
+                }
+                if bad_val < line_end {
+                    break .Error { err: ParseError.new(.InvalidHeaderValue, bad_val) }
+                }
+                let val_span = Span.new(val_start, val_end)
+                let name_bytes = buf[name_span.start..name_span.end]
+                let val_bytes = buf[val_span.start..val_span.end]
+
+                // Semantic header validation during single pass:
+                if is_request && eq_ignore_ascii_case_str(name_bytes, "host") {
+                    if host is .Some(_) {
+                        break .Error { err: ParseError.new(.DuplicateHost, pos) }
+                    }
+                    if !is_valid_host_value(val_bytes) {
+                        break .Error { err: ParseError.new(.InvalidHost, val_start) }
+                    }
+                    host = .Some(val_span)
+                } else if eq_ignore_ascii_case_str(name_bytes, "content-length") {
+                    if has_te {
+                        break .Error { err: ParseError.new(.ConflictingFraming, pos) }
+                    }
+                    if content_length is .Some(_) {
+                        break .Error { err: ParseError.new(.DuplicateContentLength, pos) }
+                    }
+                    match parse_u64_decimal_strict(val_bytes) {
+                        .Some(n) => content_length = .Some(n)
+                        .None => break .Error { err: ParseError.new(.InvalidContentLength, val_start) }
+                    }
+                } else if eq_ignore_ascii_case_str(name_bytes, "transfer-encoding") {
+                    if content_length is .Some(_) {
+                        break .Error { err: ParseError.new(.ConflictingFraming, pos) }
+                    }
+                    // Strict ADR-0003: reject repeated Transfer-Encoding headers or anything other than exact "chunked".
+                    if has_te || !eq_ignore_ascii_case_str(val_bytes, "chunked") {
+                        break .Error { err: ParseError.new(.UnsupportedTransferEncoding, val_start) }
+                    }
+                    has_te = true
+                } else if eq_ignore_ascii_case_str(name_bytes, "connection") {
+                    if header_has_token(val_bytes, "close") {
+                        conn_close = true
+                    }
+                    if header_has_token(val_bytes, "keep-alive") {
+                        conn_keep_alive = true
+                    }
+                    if header_has_token(val_bytes, "upgrade") {
+                        conn_upgrade = true
+                    }
+                } else if is_request && eq_ignore_ascii_case_str(name_bytes, "expect") {
+                    if eq_ignore_ascii_case_str(val_bytes, "100-continue") {
+                        expects_continue = true
+                    } else {
+                        break .Error { err: ParseError.new(.UnsupportedExpectation, val_start) }
+                    }
+                }
+
+                headers.push(Header { name: name_span, value: val_span })
+                continue(next)
+            }
+        }
+    }
+}
+
+/// Parses an HTTP/1.1 request head (`request-line` + headers + empty CRLF) from `buf`.
+pub fn parse_request_head(buf: [u8], limits: Limits) -> RequestParse {
+    if buf.is_empty() {
+        return .Incomplete
+    }
+    let line = scan_crlf_line(buf, 0, limits.max_head_bytes)
+    let (line_end, headers_start) = match line {
+        .NeedMore => return .Incomplete
+        .Bad { err } => {
+            // RFC 9112 §3: An oversized request-line (before the first CRLF) returns 414 URI Too Long.
+            if err.kind == .HeadTooLarge {
+                return .Error { err: ParseError.new(.UriTooLong, err.offset) }
+            }
+            return .Error { err }
+        }
+        .Found { line_end, next } => (line_end, next)
+    }
+    if line_end == 0 {
+        return .Error { err: ParseError.new(.InvalidStartLine, 0) }
+    }
+
+    // Parse: method SP request-target SP HTTP-version
+    let sp1 = loop (i: u64 = 0) {
+        if i >= line_end { break line_end }
+        if buf[i] == ' ' { break i }
+        continue(i + 1)
+    }
+    if sp1 == 0 || sp1 >= line_end {
+        return .Error { err: ParseError.new(.InvalidStartLine, 0) }
+    }
+    for i in 0u64..sp1 {
+        if !is_tchar(buf[i]) {
+            return .Error { err: ParseError.new(.InvalidMethod, i) }
+        }
+    }
+    let method_span = Span.new(0, sp1)
+    let method = Method.from_bytes(buf[0..sp1])
+
+    let target_start = sp1 + 1
+    let sp2 = loop (i: u64 = target_start) {
+        if i >= line_end { break line_end }
+        if buf[i] == ' ' { break i }
+        continue(i + 1)
+    }
+    if sp2 == target_start || sp2 >= line_end {
+        return .Error { err: ParseError.new(.InvalidStartLine, target_start) }
+    }
+    let target_len = sp2 - target_start
+    if target_len > limits.max_uri_bytes {
+        return .Error { err: ParseError.new(.UriTooLong, target_start) }
+    }
+    let target_span = Span.new(target_start, sp2)
+    let target_form = match classify_target(buf[target_start..sp2], method, target_start, limits.allow_authority_form) {
+        .Ok(f) => f
+        .Err(err) => return .Error { err }
+    }
+
+    let ver_start = sp2 + 1
+    let version = match parse_version(buf[ver_start..line_end], ver_start) {
+        .Ok(v) => v
+        .Err(err) => return .Error { err }
+    }
+
+    let st = match parse_headers(buf, headers_start, limits, true) {
+        .Incomplete => return .Incomplete
+        .Error { err } => return .Error { err }
+        .Complete { state } => state
+    }
+
+    // RFC 9112 §3.2: HTTP/1.1 requests MUST include exactly one Host header.
+    if version == .Http11 && st.host is .None {
+        return .Error { err: ParseError.new(.MissingHost, st.head_end) }
+    }
+
+    // RFC 9112 §3.2.2: Validate absolute-form URI authority and reject Host mismatch.
+    let resolved_host: Option<Span> = if target_form == .Absolute {
+        let rel_auth = extract_absolute_authority(buf[target_start..sp2])
+        let abs_auth = Span.new(target_start + rel_auth.start, target_start + rel_auth.end)
+        let auth_bytes = abs_auth.slice(buf)
+        if !is_valid_host_value(auth_bytes) {
+            return .Error { err: ParseError.new(.InvalidTarget, abs_auth.start) }
+        }
+        match st.host {
+            .Some(hsp) => {
+                if !eq_ignore_ascii_case(hsp.slice(buf), auth_bytes) {
+                    return .Error { err: ParseError.new(.HostAuthorityMismatch, hsp.start) }
+                }
+                .Some(hsp)
+            }
+            .None => .Some(abs_auth)
+        }
+    } else {
+        st.host
+    }
+
+    // RFC 9112 §6.1: Reject Transfer-Encoding in HTTP/1.0 requests.
+    if version == .Http10 && st.has_transfer_encoding {
+        return .Error { err: ParseError.new(.TransferEncodingInHttp10, st.head_end) }
+    }
+
+    let framing: BodyFraming = if st.has_transfer_encoding {
+        .Chunked
+    } else if st.content_length is .Some(n) {
+        .ContentLength { len: n }
+    } else {
+        .None
+    }
+
+    let keep_alive = if st.conn_close {
+        false
+    } else if version == .Http11 {
+        true
+    } else {
+        st.conn_keep_alive
+    }
+
+    .Complete {
+        head: RequestHead {
+            method,
+            method_span,
+            target: target_span,
+            target_form,
+            version,
+            headers: move st.headers,
+            host: resolved_host,
+            framing,
+            keep_alive,
+            expects_continue: version == .Http11 && st.expects_continue,
+            has_upgrade: st.conn_upgrade,
+            head_len: st.head_end,
+        }
+    }
+}
+
+/// Parses an HTTP/1.1 response head (`status-line` + headers + empty CRLF) from `buf`.
+/// `req_method` is required by RFC 9112 §6.3 to enforce zero-length body for `HEAD` responses.
+pub fn parse_response_head(buf: [u8], req_method: Method, limits: Limits) -> ResponseParse {
+    if buf.is_empty() {
+        return .Incomplete
+    }
+    let line = scan_crlf_line(buf, 0, limits.max_head_bytes)
+    let (line_end, headers_start) = match line {
+        .NeedMore => return .Incomplete
+        .Bad { err } => {
+            // RFC 9112 §3: An oversized request-line (before the first CRLF) returns 414 URI Too Long.
+            if err.kind == .HeadTooLarge {
+                return .Error { err: ParseError.new(.UriTooLong, err.offset) }
+            }
+            return .Error { err }
+        }
+        .Found { line_end, next } => (line_end, next)
+    }
+
+    // RFC 9112 §4: status-line = HTTP-version SP status-code [ SP [ reason-phrase ] ]
+    // Minimum valid status-line is 12 bytes: `HTTP/1.1 200`
+    if line_end < 12 {
+        return .Error { err: ParseError.new(.InvalidStartLine, 0) }
+    }
+    let version = match parse_version(buf[0..8], 0) {
+        .Ok(v) => v
+        .Err(err) => return .Error { err }
+    }
+    if buf[8] != ' ' {
+        return .Error { err: ParseError.new(.InvalidStartLine, 8) }
+    }
+    let status_val = match parse_u64_decimal_strict(buf[9..12]) {
+        .Some(n) if n >= 100u64 && n <= 999u64 => n.to_u16()
+        _ => return .Error { err: ParseError.new(.InvalidStatusCode, 9) }
+    }
+
+    let reason_span = if line_end == 12 {
+        Span.new(12, 12)
+    } else {
+        if buf[12] != ' ' {
+            return .Error { err: ParseError.new(.InvalidStartLine, 12) }
+        }
+        for i in 13u64..line_end {
+            if !is_field_value_byte(buf[i]) {
+                return .Error { err: ParseError.new(.InvalidStartLine, i) }
+            }
+        }
+        Span.new(13, line_end)
+    }
+
+    let st = match parse_headers(buf, headers_start, limits, false) {
+        .Incomplete => return .Incomplete
+        .Error { err } => return .Error { err }
+        .Complete { state } => state
+    }
+
+    // RFC 9112 §6.3: 1xx, 204, 304, and responses to HEAD never carry a message body.
+    let bodyless = req_method == .Head
+        || (status_val >= 100u16 && status_val <= 199u16)
+        || status_val == 204u16
+        || status_val == 304u16
+
+    let framing: BodyFraming = if bodyless {
+        .None
+    } else if st.has_transfer_encoding {
+        .Chunked
+    } else if st.content_length is .Some(n) {
+        .ContentLength { len: n }
+    } else {
+        .UntilEof
+    }
+
+    let keep_alive = if framing == .UntilEof || st.conn_close {
+        false
+    } else if version == .Http11 {
+        true
+    } else {
+        st.conn_keep_alive
+    }
+
+    .Complete {
+        head: ResponseHead {
+            version,
+            status: status_val,
+            reason: reason_span,
+            headers: move st.headers,
+            framing,
+            keep_alive,
+            is_upgrade: status_val == 101u16,
+            head_len: st.head_end,
+        }
+    }
+}

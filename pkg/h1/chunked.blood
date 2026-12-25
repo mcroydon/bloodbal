@@ -1,0 +1,340 @@
+/// Strict incremental RFC 9112 §7.1 chunked transfer-coding decoder and encoder.
+///
+/// Pure sans-I/O (`caps: []`, zero `unsafe`). Zero runtime traps on arbitrary input.
+namespace h1
+
+/// Internal state of `ChunkDecoder`.
+@derive(Eq, Show, Copy)
+pub enum ChunkPhase {
+    SizeLine
+    Data { remaining: u64 }
+    DataCr
+    DataLf
+    Trailers { count: u64, bytes: u64 }
+    Done
+    Failed
+}
+
+/// Incremental RFC 9112 §7.1 chunked stream decoder.
+@derive(Eq, Show)
+pub struct ChunkDecoder {
+    pub phase: ChunkPhase
+    pub limits: Limits
+    pub total_decoded: u64
+}
+
+pub fn ChunkDecoder.new(limits: Limits) -> ChunkDecoder {
+    ChunkDecoder { phase: .SizeLine, limits, total_decoded: 0 }
+}
+
+pub fn ChunkDecoder.is_done(d: ChunkDecoder) -> bool {
+    d.phase is .Done
+}
+
+/// Result of one incremental `ChunkDecoder.decode` step over `buf`.
+@derive(Eq, Show, Copy)
+pub enum ChunkStep {
+    /// Emitted payload bytes at `buf[span.start..span.end]`; caller must consume `consumed` bytes.
+    Data { span: Span, consumed: u64 }
+    /// Decoder advanced internal state (e.g. finished CRLF or trailer line); consume `consumed` bytes and step again.
+    Progress { consumed: u64 }
+    /// Need more bytes from the transport before making progress.
+    NeedMore
+    /// Final zero chunk and terminating trailer CRLF consumed (`consumed` bytes).
+    Done { consumed: u64 }
+    /// Malformed chunk framing; caller must abort/close the connection.
+    Error { err: ParseError }
+}
+
+/// Scans a single CRLF-terminated line starting at `0` within `max_len` bytes.
+priv fn scan_chunk_line(buf: [u8], max_len: u64, too_large: ParseErrorKind) -> LineScan {
+    let n = buf.len()
+    let cap = if n < max_len { n } else { max_len }
+    loop (i: u64 = 0) {
+        if i >= cap {
+            if n >= max_len {
+                break .Bad { err: ParseError.new(too_large, max_len) }
+            }
+            break .NeedMore
+        }
+        let b = buf[i]
+        if b == '\n' {
+            break .Bad { err: ParseError.new(.BareLineEnding, i) }
+        }
+        if b == '\r' {
+            if i + 1 >= n {
+                if i + 1 >= max_len {
+                    break .Bad { err: ParseError.new(too_large, max_len) }
+                }
+                break .NeedMore
+            }
+            if i + 1 >= max_len {
+                break .Bad { err: ParseError.new(too_large, max_len) }
+            }
+            if buf[i + 1] != '\n' {
+                break .Bad { err: ParseError.new(.BareLineEnding, i) }
+            }
+            break .Found { line_end: i, next: i + 2 }
+        }
+        continue(i + 1)
+    }
+}
+
+/// Parses `chunk-size [ chunk-ext ]` (RFC 9112 §7.1.1).
+/// Strictly requires `1*HEXDIG`, optional `BWS ";" chunk-ext` (no CTL/NUL), and overflow-checked u64.
+priv fn parse_chunk_size_line(line: [u8], max_ext: u64) -> Result<u64, ParseError> {
+    let n = line.len()
+    if n == 0 {
+        return .Err(ParseError.new(.InvalidChunkSize, 0))
+    }
+    // Scan leading hex digits.
+    let hex_end = loop (i: u64 = 0) {
+        if i >= n { break i }
+        let c = line[i]
+        let is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !is_hex { break i }
+        continue(i + 1)
+    }
+    if hex_end == 0 {
+        return .Err(ParseError.new(.InvalidChunkSize, 0))
+    }
+    let size = match parse_u64_hex_strict(line[0..hex_end]) {
+        .Some(v) => v
+        .None => return .Err(ParseError.new(.ChunkSizeOverflow, 0))
+    }
+    if hex_end == n {
+        return .Ok(size)
+    }
+    // RFC 9112 §7.1.1: After hex digits, only optional BWS followed by `;` (chunk-ext) is allowed.
+    let semi = loop (i: u64 = hex_end) {
+        if i >= n || !is_ows(line[i]) { break i }
+        continue(i + 1)
+    }
+    if semi >= n || line[semi] != ';' {
+        return .Err(ParseError.new(.InvalidChunkSize, semi))
+    }
+    let ext_len = n - semi
+    if ext_len > max_ext {
+        return .Err(ParseError.new(.ChunkExtTooLarge, semi))
+    }
+    // RFC 9112 §7.1.1: `*( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`
+    // Require at least one valid `tchar` for `chunk-ext-name` after `;` (reject bare `2;\r\n`).
+    let name_start = loop (i: u64 = semi + 1) {
+        if i >= n || !is_ows(line[i]) { break i }
+        continue(i + 1)
+    }
+    if name_start >= n || !is_tchar(line[name_start]) {
+        return .Err(ParseError.new(.InvalidChunkSize, name_start))
+    }
+    for i in semi..n {
+        if !is_field_value_byte(line[i]) {
+            return .Err(ParseError.new(.InvalidChunkSize, i))
+        }
+    }
+    .Ok(size)
+}
+
+/// Validates a single RFC 9112 §7.1.2 trailer field line (`field-name ":" OWS field-value OWS`).
+priv fn validate_trailer_line(line: [u8]) -> Result<(), ParseError> {
+    let n = line.len()
+    if n == 0 {
+        return .Ok(())
+    }
+    if is_ows(line[0]) {
+        return .Err(ParseError.new(.ObsFold, 0))
+    }
+    let colon = loop (i: u64 = 0) {
+        if i >= n { break n }
+        if line[i] == ':' { break i }
+        continue(i + 1)
+    }
+    if colon == 0 || colon >= n {
+        return .Err(ParseError.new(.InvalidHeaderName, 0))
+    }
+    for i in 0u64..colon {
+        if !is_tchar(line[i]) {
+            return .Err(ParseError.new(.InvalidHeaderName, i))
+        }
+    }
+    for i in (colon + 1)..n {
+        if !is_field_value_byte(line[i]) {
+            return .Err(ParseError.new(.InvalidHeaderValue, i))
+        }
+    }
+    .Ok(())
+}
+
+/// Advances the chunked decoder by one step on `buf`.
+pub fn ChunkDecoder.decode(mut d: ChunkDecoder, buf: [u8]) -> ChunkStep {
+    match d.phase {
+        .Done => .Done { consumed: 0 }
+        .Failed => .Error { err: ParseError.new(.InvalidChunkSize, 0) }
+        .SizeLine => {
+            if buf.is_empty() {
+                return .NeedMore
+            }
+            // Maximum chunk-size line: 16 hex digits + chunk-ext + CRLF (with safe headroom).
+            let max_line = if d.limits.max_chunk_ext_bytes > std.u64.MAX - 32u64 {
+                std.u64.MAX
+            } else {
+                d.limits.max_chunk_ext_bytes + 32u64
+            }
+            match scan_chunk_line(buf, max_line, .ChunkExtTooLarge) {
+                .NeedMore => .NeedMore
+                .Bad { err } => {
+                    d.phase = .Failed
+                    .Error { err }
+                }
+                .Found { line_end, next } => {
+                    match parse_chunk_size_line(buf[0..line_end], d.limits.max_chunk_ext_bytes) {
+                        .Err(err) => {
+                            d.phase = .Failed
+                            .Error { err }
+                        }
+                        .Ok(size) => {
+                            if size == 0 {
+                                d.phase = .Trailers { count: 0, bytes: 0 }
+                            } else {
+                                d.phase = .Data { remaining: size }
+                            }
+                            .Progress { consumed: next }
+                        }
+                    }
+                }
+            }
+        }
+        .Data { remaining } => {
+            if buf.is_empty() {
+                return .NeedMore
+            }
+            let take = if buf.len() < remaining { buf.len() } else { remaining }
+            let left = remaining - take
+            if d.total_decoded <= std.u64.MAX - take {
+                d.total_decoded = d.total_decoded + take
+            } else {
+                d.total_decoded = std.u64.MAX
+            }
+            if left == 0 {
+                d.phase = .DataCr
+            } else {
+                d.phase = .Data { remaining: left }
+            }
+            .Data { span: Span.new(0, take), consumed: take }
+        }
+        .DataCr => {
+            if buf.is_empty() {
+                return .NeedMore
+            }
+            if buf[0] != '\r' {
+                d.phase = .Failed
+                return .Error { err: ParseError.new(.InvalidChunkTerminator, 0) }
+            }
+            if buf.len() >= 2 {
+                if buf[1] != '\n' {
+                    d.phase = .Failed
+                    return .Error { err: ParseError.new(.InvalidChunkTerminator, 1) }
+                }
+                d.phase = .SizeLine
+                .Progress { consumed: 2 }
+            } else {
+                d.phase = .DataLf
+                .Progress { consumed: 1 }
+            }
+        }
+        .DataLf => {
+            if buf.is_empty() {
+                return .NeedMore
+            }
+            if buf[0] != '\n' {
+                d.phase = .Failed
+                return .Error { err: ParseError.new(.InvalidChunkTerminator, 0) }
+            }
+            d.phase = .SizeLine
+            .Progress { consumed: 1 }
+        }
+        .Trailers { count, bytes } => {
+            if buf.is_empty() {
+                return .NeedMore
+            }
+            let budget = if d.limits.max_trailer_bytes > bytes {
+                d.limits.max_trailer_bytes - bytes
+            } else {
+                0u64
+            }
+            if budget < 2u64 {
+                d.phase = .Failed
+                return .Error { err: ParseError.new(.TrailersTooLarge, 0) }
+            }
+            match scan_chunk_line(buf, budget, .TrailersTooLarge) {
+                .NeedMore => .NeedMore
+                .Bad { err } => {
+                    d.phase = .Failed
+                    .Error { err }
+                }
+                .Found { line_end, next } => {
+                    if line_end == 0 {
+                        d.phase = .Done
+                        return .Done { consumed: next }
+                    }
+                    if count >= d.limits.max_trailers {
+                        d.phase = .Failed
+                        return .Error { err: ParseError.new(.TooManyTrailers, 0) }
+                    }
+                    match validate_trailer_line(buf[0..line_end]) {
+                        .Err(err) => {
+                            d.phase = .Failed
+                            .Error { err }
+                        }
+                        .Ok(()) => {
+                            d.phase = .Trailers { count: count + 1, bytes: bytes + next }
+                            .Progress { consumed: next }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Writes `n` as lowercase ASCII hex digits into `out`.
+pub fn push_hex_u64(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0 {
+        out.push_byte('0')
+        return
+    }
+    let digits: [u8; 16] = [0u8; 16]
+    let len = loop (v: u64 = n, idx: u64 = 0) {
+        if v == 0 { break idx }
+        let nib = (v & 15u64).to_u8()
+        let ch: u8 = if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) }
+        digits[idx] = ch
+        continue(v >> 4u64, idx + 1)
+    }
+    loop (i: u64 = len) {
+        if i == 0 { break }
+        out.push_byte(digits[i - 1])
+        continue(i - 1)
+    }
+}
+
+/// Writes a chunk framing header (`<hex-len>\r\n`) into `out`.
+pub fn write_chunk_header(mut out: std.bytes.Bytes, len: u64) {
+    push_hex_u64(mut out, len)
+    out.push_str("\r\n")
+}
+
+/// Encodes one non-empty data chunk (`<hex-len>\r\n<data>\r\n`) into `out`.
+/// Empty `data` is a no-op so callers cannot accidentally emit a premature zero-length terminator.
+pub fn write_chunk(mut out: std.bytes.Bytes, data: [u8]) {
+    if data.is_empty() {
+        return
+    }
+    write_chunk_header(mut out, data.len())
+    out.push_bytes(data)
+    out.push_str("\r\n")
+}
+
+/// Writes the terminating zero-length chunk (`0\r\n\r\n`) into `out`.
+pub fn write_final_chunk(mut out: std.bytes.Bytes) {
+    out.push_str("0\r\n\r\n")
+}

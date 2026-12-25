@@ -1,0 +1,42 @@
+/// Non-blocking single-poller HTTP/1.1 reverse proxy transport engine (`pkg/engine`).
+///
+/// Implements the `proxy.TransportMeta` boundary (ADR-0001) on top of `std.sys.Net`,
+/// `std.sys.Unix`, `std.sys.Poll`, `std.sys.Fs`, and `std.sys.Clock` with zero crypto
+/// dependencies and zero `unsafe`.
+namespace engine
+
+/// Engine package version.
+pub const VERSION: str = "0.1.0"
+
+/// Runtime counters returned when an `Engine` finishes serving.
+@derive(Eq, Show)
+pub struct Stats {
+    pub connections_accepted: u64 = 0u64
+    pub connections_denied: u64 = 0u64
+    pub requests_completed: u64 = 0u64
+    pub requests_failed: u64 = 0u64
+    pub reproxy_files_served: u64 = 0u64
+    pub reproxy_urls_served: u64 = 0u64
+    pub upgrades_tunneled: u64 = 0u64
+    pub upstream_retries: u64 = 0u64
+    pub pool_hits: u64 = 0u64
+    pub pool_misses: u64 = 0u64
+    pub reloads_succeeded: u64 = 0u64
+    pub reloads_failed: u64 = 0u64
+}
+
+/// Standalone pure-HTTP/1.1 `proxy.TransportMeta` layer (ADR-0001).
+pub layer StandaloneMeta: proxy.TransportMeta {
+    fn engine_name() -> str {
+        "bloodbal-poll-h1"
+    }
+    fn capabilities() -> proxy.EngineCaps {
+        proxy.EngineCaps {
+            supports_http11: true,
+            supports_http2: false,
+            supports_sendfile: true,
+            supports_upgrade_splice: true,
+            supports_proxy_protocol: true,
+        }
+    }
+}

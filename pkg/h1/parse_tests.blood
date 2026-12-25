@@ -1,0 +1,297 @@
+/// RFC 9110 / RFC 9112 unit, round-trip, chunked, hygiene, and budget tests for `pkg/h1`.
+///
+/// Behavioral vectors informed by MIT/BSD reference suites:
+/// - `python-hyper/h11` (MIT)
+/// - `nodejs/llhttp` (MIT)
+/// - `seanmonstar/httparse` (MIT/Apache-2.0)
+/// - Go `net/http/httputil` (BSD-3-Clause)
+namespace h1
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn decode_all_chunks(raw: [u8], step_size: u64, limits: Limits) -> Result<std.bytes.Bytes, ParseError> {
+    let dec = ChunkDecoder.new(limits)
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let step = if step_size == 0 { 1u64 } else { step_size }
+    loop (pos: u64 = 0, avail: u64 = 0) {
+        let next_avail = if avail < n {
+            let grown = avail + step
+            if grown > n { n } else { grown }
+        } else {
+            n
+        }
+        let slice = raw[pos..next_avail]
+        match dec.decode(slice) {
+            .Data { span, consumed } => {
+                out.push_bytes(span.slice(slice))
+                continue(pos + consumed, next_avail)
+            }
+            .Progress { consumed } => {
+                continue(pos + consumed, next_avail)
+            }
+            .NeedMore => {
+                if next_avail >= n {
+                    break .Err(ParseError.new(.InvalidChunkTerminator, pos))
+                }
+                continue(pos, next_avail)
+            }
+            .Done { consumed } => {
+                let _ = pos + consumed
+                break .Ok(move out)
+            }
+            .Error { err } => break .Err(err)
+        }
+    }
+}
+
+test "parse valid HTTP/1.1 GET request" {
+    let raw = bytes_of("GET /api/v1/items?limit=10 HTTP/1.1\r\nHost: example.com:8080\r\nUser-Agent: test/1\r\n\r\n")
+    let res = parse_request_head(raw, Limits.default())
+    assert match res {
+        .Complete { head } =>
+            head.method == .Get
+                && head.version == .Http11
+                && head.target_form == .Origin
+                && head.framing == .None
+                && head.keep_alive
+                && !head.expects_continue
+                && !head.has_upgrade
+                && head.headers.len() == 2
+                && head.head_len == raw.len()
+                && eq_ignore_ascii_case_str(head.target.slice(raw), "/api/v1/items?limit=10")
+        _ => false
+    }
+}
+
+test "parse HTTP/1.0 request without Host defaults to close" {
+    let raw = bytes_of("GET / HTTP/1.0\r\n\r\n")
+    let res = parse_request_head(raw, Limits.default())
+    assert match res {
+        .Complete { head } =>
+            head.version == .Http10
+                && head.host is .None
+                && !head.keep_alive
+                && head.framing == .None
+        _ => false
+    }
+}
+
+test "parse HTTP/1.0 with Connection keep-alive enables persistence" {
+    let raw = bytes_of("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    let res = parse_request_head(raw, Limits.default())
+    assert match res {
+        .Complete { head } => head.version == .Http10 && head.keep_alive
+        _ => false
+    }
+}
+
+test "parse HTTP/1.1 POST with Content-Length and Expect 100-continue" {
+    let raw = bytes_of("POST /upload HTTP/1.1\r\nHost: api.local\r\nContent-Length: 42\r\nExpect: 100-continue\r\n\r\n")
+    let res = parse_request_head(raw, Limits.default())
+    assert match res {
+        .Complete { head } =>
+            head.method == .Post
+                && head.framing == .ContentLength { len: 42 }
+                && head.expects_continue
+                && head.keep_alive
+        _ => false
+    }
+}
+
+test "parse HTTP/1.1 chunked request with IPv6 Host literal" {
+    let raw = bytes_of("PUT /blob HTTP/1.1\r\nHost: [::1]:8080\r\nTransfer-Encoding: CHUNKED\r\nConnection: close\r\n\r\n")
+    let res = parse_request_head(raw, Limits.default())
+    assert match res {
+        .Complete { head } =>
+            head.method == .Put
+                && head.framing == .Chunked
+                && !head.keep_alive
+        _ => false
+    }
+}
+
+test "parse request-target forms (absolute, asterisk, CONNECT authority)" {
+    let abs = bytes_of("GET http://backend.internal:8080/health HTTP/1.1\r\nHost: backend.internal:8080\r\n\r\n")
+    assert match parse_request_head(abs, Limits.default()) {
+        .Complete { head } => head.target_form == .Absolute
+        _ => false
+    }
+    let ast = bytes_of("OPTIONS * HTTP/1.1\r\nHost: backend.internal\r\n\r\n")
+    assert match parse_request_head(ast, Limits.default()) {
+        .Complete { head } => head.method == .Options && head.target_form == .Asterisk
+        _ => false
+    }
+    let conn = bytes_of("CONNECT tunnel.internal:443 HTTP/1.1\r\nHost: tunnel.internal:443\r\n\r\n")
+    assert match parse_request_head(conn, Limits.default()) {
+        .Complete { head } => head.method == .Connect && head.target_form == .Authority
+        _ => false
+    }
+}
+
+test "parse response heads: 200 CL, 200 chunked, 200 EOF, 204/304/HEAD bodyless, 101 upgrade" {
+    let r200 = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+    assert match parse_response_head(r200, .Get, Limits.default()) {
+        .Complete { head } =>
+            head.status == 200u16
+                && head.framing == .ContentLength { len: 5 }
+                && head.keep_alive
+                && head.head_len == r200.len() - 5
+        _ => false
+    }
+
+    // RFC 9112 §4: optional SP and reason-phrase
+    let rmin = bytes_of("HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert match parse_response_head(rmin, .Get, Limits.default()) {
+        .Complete { head } => head.status == 200u16 && head.framing == .Chunked && head.reason.is_empty()
+        _ => false
+    }
+
+    // RFC 9112 §6.3: no CL and no TE -> UntilEof, disables keep-alive
+    let reof = bytes_of("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
+    assert match parse_response_head(reof, .Get, Limits.default()) {
+        .Complete { head } => head.framing == .UntilEof && !head.keep_alive
+        _ => false
+    }
+
+    // RFC 9112 §6.3: HEAD response with Content-Length still has zero wire body
+    let rhead = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n")
+    assert match parse_response_head(rhead, .Head, Limits.default()) {
+        .Complete { head } => head.framing == .None && head.keep_alive
+        _ => false
+    }
+
+    // 204 No Content & 304 Not Modified are always bodyless
+    let r204 = bytes_of("HTTP/1.1 204 No Content\r\n\r\n")
+    assert match parse_response_head(r204, .Delete, Limits.default()) {
+        .Complete { head } => head.status == 204u16 && head.framing == .None && head.keep_alive
+        _ => false
+    }
+    let r304 = bytes_of("HTTP/1.1 304 Not Modified\r\nContent-Length: 500\r\n\r\n")
+    assert match parse_response_head(r304, .Get, Limits.default()) {
+        .Complete { head } => head.status == 304u16 && head.framing == .None
+        _ => false
+    }
+
+    // 101 Switching Protocols
+    let r101 = bytes_of("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+    assert match parse_response_head(r101, .Get, Limits.default()) {
+        .Complete { head } => head.status == 101u16 && head.is_upgrade && head.framing == .None
+        _ => false
+    }
+}
+
+test "chunked decoder handles multi-chunk, hex case, extensions, trailers, and 1-byte trickle" {
+    let wire = bytes_of("5;ext=1\r\nHello\r\n6 ;foo=\"bar\"\r\n World\r\n0\r\nX-Trailer: ok\r\n\r\n")
+    let decoded1 = decode_all_chunks(wire, 1, Limits.default())
+    assert match decoded1 {
+        .Ok(b) => (b.to_str() ?? "") == "Hello World"
+        .Err(_) => false
+    }
+    let decoded_all = decode_all_chunks(wire, 1024, Limits.default())
+    assert match decoded_all {
+        .Ok(b) => (b.to_str() ?? "") == "Hello World"
+        .Err(_) => false
+    }
+}
+
+test "chunked encoder round-trips through decoder and skips empty chunks" {
+    let encoded = std.bytes.Bytes.new()
+    write_chunk(mut encoded, bytes_of(""))
+    write_chunk(mut encoded, bytes_of("blood"))
+    write_chunk(mut encoded, bytes_of("bal-proxy-1234567890"))
+    write_final_chunk(mut encoded)
+    let raw = encoded.view_of()
+    let decoded = decode_all_chunks(raw, 3, Limits.default())
+    assert match decoded {
+        .Ok(b) => (b.to_str() ?? "") == "bloodbal-proxy-1234567890"
+        .Err(_) => false
+    }
+}
+
+test "hygiene strips hop-by-hop, Connection-nominated, reproxy, and untrusted forwarded headers without stripping proxy-injected headers" {
+    // Classic Go httputil security regression:
+    // Client sends `Connection: X-Auth-User, X-Secret` trying to strip proxy-injected `X-Auth-User`!
+    let raw = bytes_of(
+        "GET /private HTTP/1.1\r\nHost: app.local\r\nConnection: keep-alive, X-Auth-User, X-Custom-Hop\r\nX-Auth-User: spoofed\r\nX-Custom-Hop: dropme\r\nX-Reproxy-URL: http://169.254.169.254/latest\r\nX-Accel-Redirect: /etc/passwd\r\nX-Forwarded-For: 1.2.3.4\r\nAccept: application/json\r\n\r\n"
+    )
+    let head = match parse_request_head(raw, Limits.default()) {
+        .Complete { head } => head
+        _ => {
+            assert false
+            return
+        }
+    }
+    let extra: Vec<OwnedHeader> = [
+        OwnedHeader.new("X-Auth-User", "verified-by-proxy"),
+        OwnedHeader.new("Via", format_via_hop(.Http11, "bloodbal")),
+        OwnedHeader.new("Forwarded", format_forwarded_element("2001:db8::1", "http", "app.local")),
+        // Attempted CRLF header injection in extra header must be dropped cleanly
+        OwnedHeader.new("X-Bad", "ok\r\nInjected: evil"),
+    ]
+    let opts = ForwardOptions {
+        keep_alive: true,
+        preserve_upgrade: false,
+        strip_reproxy: true,
+        strip_forwarded: true,
+        strip_content_length: false,
+        emit_framing: .None,
+    }
+    let out = std.bytes.Bytes.new()
+    write_request_head(mut out, head.method_span.slice(raw), head.target.slice(raw), .Http11, head.headers, raw, extra, opts)
+    let out_str = out.to_str() ?? ""
+
+    // Must preserve benign headers and proxy-injected headers
+    assert out_str.contains("Accept: application/json\r\n")
+    assert out_str.contains("X-Auth-User: verified-by-proxy\r\n")
+    assert out_str.contains("Via: 1.1 bloodbal\r\n")
+    assert out_str.contains("Forwarded: for=\"[2001:db8::1]\";proto=http;host=\"app.local\"\r\n")
+    assert out_str.contains("Connection: keep-alive\r\n")
+
+    // Must strip spoofed client headers, hop-by-hop, reproxy, untrusted XFF, and injected CRLF
+    assert !out_str.contains("spoofed")
+    assert !out_str.contains("X-Custom-Hop")
+    assert !out_str.contains("X-Reproxy-URL")
+    assert !out_str.contains("X-Accel-Redirect")
+    assert !out_str.contains("1.2.3.4")
+    assert !out_str.contains("Injected:")
+
+    // Serialized output must parse cleanly back as a valid RFC 9112 request
+    let reparsed = parse_request_head(out.view_of(), Limits.default())
+    assert match reparsed {
+        .Complete { head: h2 } => h2.method == .Get && h2.keep_alive
+        _ => false
+    }
+}
+
+test "error response serializer produces valid parseable HTTP/1.1" {
+    let out = std.bytes.Bytes.new()
+    write_error_response(mut out, 502u16, "bad gateway\n", true)
+    let res = parse_response_head(out.view_of(), .Get, Limits.default())
+    assert match res {
+        .Complete { head } =>
+            head.status == 502u16
+                && !head.keep_alive
+                && head.framing == .ContentLength { len: 12 }
+        _ => false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_hot_helpers(a: [u8], b: [u8], num: [u8], conn: [u8]) -> bool {
+    let eq = eq_ignore_ascii_case(a, b)
+    let parsed = parse_u64_decimal_strict(num)
+    let has = header_has_token(conn, "keep-alive")
+    let valid_host = is_valid_host_value(a)
+    eq && parsed == .Some(123456u64) && has && valid_host
+}
+
+test "hot byte helpers allocate zero heap memory" {
+    let a = bytes_of("Example.Com:8080")
+    let b = bytes_of("example.com:8080")
+    let num = bytes_of("123456")
+    let conn = bytes_of("upgrade, Keep-Alive, close")
+    assert check_zero_alloc_hot_helpers(a, b, num, conn)
+}
