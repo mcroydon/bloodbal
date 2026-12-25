@@ -1146,3 +1146,37 @@ test "security: IdlePool evicts desynced upstream sockets and 101 tunnels enforc
         assert !r2.contains("POISON")
     }
 }
+
+test "security: global max_total_spool_bytes cap rejects oversized spooled upload with 503" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+
+        // threshold = 128B, global cap = 512B, max_body_bytes = 4096B -> 1024B upload hits global cap (503).
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"up\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"up\"\n[limits]\nbuffer_threshold_bytes = 128\nmax_total_spool_bytes = 512\nmax_body_bytes = 4096\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let big = std.bytes.Bytes.with_capacity(1024u64)
+        for _ in 0u64..1024u64 { big.push_byte('B') }
+        let big_str = big.to_str() ?? ""
+        let small = std.bytes.Bytes.with_capacity(300u64)
+        for _ in 0u64..300u64 { small.push_byte('S') }
+        let small_str = small.to_str() ?? ""
+
+        let (r_over, r_ok) = scope {
+            let t_up = fork { run_body_echo_backend(up_raw, 1u64) }
+            let t_proxy = fork { run_proxy_raw(toml_cfg, proxy_raw, stop)? }
+
+            let a = roundtrip_close(proxy_port, "POST /big HTTP/1.1\r\nHost: a\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n$big_str")
+            let b = roundtrip_close(proxy_port, "POST /ok HTTP/1.1\r\nHost: a\r\nContent-Length: 300\r\nConnection: close\r\n\r\n$small_str")
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let _ = std.tasks.Task.join(move t_proxy)
+            (move a, move b)
+        }
+
+        assert r_over.contains("503 Service Unavailable")
+        assert r_ok.ends_with("\r\n\r\nlen=300 first=83 last=83")
+    }
+}

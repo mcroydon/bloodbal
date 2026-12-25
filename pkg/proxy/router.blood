@@ -159,9 +159,34 @@ priv fn canonical_prefix(prefix: str) -> str {
     out.to_str() ?? "/"
 }
 
-/// True if `path` contains a dot-segment `..` or percent-encoded `%2e%2e` traversal attempt.
+/// True if `path` contains a dot-segment `..`, percent-encoded `%2e%2e`, double-encoded `%252e`,
+/// backslash `\`, or percent-encoded path separator (`%2f` / `%5c`) traversal attempt.
 pub fn has_path_traversal(path: [u8]) -> bool {
     let n = path.len()
+    // Reject backslashes, encoded slashes (`%2f`), encoded backslashes (`%5c`), and double-encoded dots (`%252e`).
+    for k in 0u64..n {
+        let b = path[k]
+        if b == '\\' {
+            return true
+        }
+        if b == '%' && k + 2 < n {
+            let h1b = h1.ascii_lower(path[k + 1])
+            let h2b = h1.ascii_lower(path[k + 2])
+            if (h1b == '2' && h2b == 'f') || (h1b == '5' && h2b == 'c') {
+                return true
+            }
+            if h1b == '2' && h2b == '5' && k + 4 < n {
+                let d1 = h1.ascii_lower(path[k + 3])
+                let d2 = h1.ascii_lower(path[k + 4])
+                if d1 == '2' && (d2 == 'e' || d2 == 'f') {
+                    return true
+                }
+                if d1 == '5' && d2 == 'c' {
+                    return true
+                }
+            }
+        }
+    }
     let seg_start: u64 = 0
     loop (i: u64 = 0, s: u64 = seg_start) {
         if i >= n || path[i] == '/' {
@@ -392,18 +417,20 @@ priv fn find_route(r: Router, host_norm: str, path: [u8]) -> Option<u32> {
     .None
 }
 
-/// Rewrites `path` + `query` when `strip_prefix` is enabled, guaranteeing a leading `'/'`.
+/// Rewrites `path` + `query` when `strip_prefix` is enabled, guaranteeing a single leading `'/'`
+/// (prevents protocol-relative `//host/` confusion after prefix stripping).
 priv fn rewrite_target(path: [u8], query: [u8], cr: CompiledRoute) -> str {
     let out = std.bytes.Bytes.with_capacity(path.len() + query.len() + 1)
     if cr.strip_prefix && cr.prefix_len > 1 && cr.prefix_len <= path.len() {
         let rest = path[cr.prefix_len..path.len()]
-        if rest.is_empty() {
-            out.push_byte('/')
-        } else if rest[0] != '/' {
-            out.push_byte('/')
-            out.push_bytes(rest)
-        } else {
-            out.push_bytes(rest)
+        // Collapse any multiple leading slashes (e.g. `/api//evil.com/` -> `/evil.com/`).
+        let trim_start = loop (k: u64 = 0u64) {
+            if k >= rest.len() || rest[k] != '/' { break k }
+            continue(k + 1u64)
+        }
+        out.push_byte('/')
+        if trim_start < rest.len() {
+            out.push_bytes(rest[trim_start..rest.len()])
         }
     } else if path.is_empty() {
         out.push_byte('/')

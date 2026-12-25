@@ -259,3 +259,29 @@ test "fuzz: arbitrary bytes never trap PROXY protocol, Range, or host/path helpe
     let _ = normalize_host_bytes(slice)
     assert true
 }
+
+test "security: router rejects backslash, encoded slashes, double-encoded dots, and collapses strip_prefix leading slashes" {
+    assert has_path_traversal(sb("/api/a\\b"))
+    assert has_path_traversal(sb("/api/%5c.."))
+    assert has_path_traversal(sb("/api/%2f../secret"))
+    assert has_path_traversal(sb("/api/%2Fadmin"))
+    assert has_path_traversal(sb("/api/%252e%252e/secret"))
+    assert !has_path_traversal(sb("/api/v1/items/ok-file_2.json"))
+
+    let cfg = Config.from_toml(
+        "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api\"\nbackends = [\"127.0.0.1:3000\"]\n[[routes]]\npath_prefix = \"/api\"\npool = \"api\"\nstrip_prefix = true\n"
+    )?
+    let r = Router.from_config(cfg)?
+    // `/api//evil.com/x` must rewrite to `/evil.com/x`, NEVER protocol-relative `//evil.com/x`!
+    assert match r.resolve(sb("a"), sb("/api//evil.com/x?k=1")) {
+        .Matched { route_idx: _, pool_idx: _, rewritten_target } => rewritten_target == "/evil.com/x?k=1"
+        _ => false
+    }
+    assert r.resolve(sb("a"), sb("/api/%2fsecret")) == .BadTarget
+    assert r.resolve(sb("a"), sb("/api/a\\b")) == .BadTarget
+
+    // Config rejects invalid spool_dir (relative or containing `..`)
+    assert (try Config.from_toml(
+        "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api\"\nbackends = [\"127.0.0.1:3000\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"api\"\n[limits]\nspool_dir = \"/tmp/../etc\"\n"
+    )).is_err()
+}

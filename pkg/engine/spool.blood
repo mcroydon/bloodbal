@@ -42,14 +42,15 @@ priv fn write_all_at(fd: i32, offset: u64, data: [u8]) -> bool needs { std.sys.F
     ok
 }
 
-/// Opens a private `0o600` temp spool file, unlinks it immediately, and writes `initial` + `extra`.
+/// Opens a private `0o600` temp spool file under `spool_dir`, unlinks it immediately, and writes `initial` + `extra`.
 priv fn spool_open_and_spill(
+    spool_dir: str,
     seq: u64,
     initial: [u8],
     extra: [u8],
 ) -> Option<ReqSpool> needs { std.sys.Fs } {
     let (pid, salt) = std.sys.Fs.temp_seed("bloodbal-spool")
-    let path = "/tmp/bloodbal-spool-$pid-$salt-$seq.tmp"
+    let path = std.path.join(spool_dir, "bloodbal-spool-$pid-$salt-$seq.tmp")
     let os_path = std.path.OsPath.from_str(path)
     let opened = try std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateNew, 384u32)
     let .Ok(fd) = move opened else { return .None }

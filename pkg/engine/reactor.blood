@@ -187,6 +187,7 @@ pub struct Engine {
     priv admin_reload_pending: bool
     priv config_gen: u64
     priv spool_seq: u64
+    priv active_spool_bytes: u64
     priv health_gen: u64
     priv health_probes: Vec<HealthProbe>
     priv pending_logs: Vec<str>
@@ -219,6 +220,7 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
         admin_reload_pending: false,
         config_gen: 1u64,
         spool_seq: 0u64,
+        active_spool_bytes: 0u64,
         health_gen: 0u64,
         health_probes: [],
         pending_logs: [],
@@ -434,6 +436,19 @@ priv fn release_slot_resources(mut eng: Engine, mut poll: std.sys.Poller, s: u64
     }
 }
 
+/// Closes slot `s`'s disk spool and releases its contribution to `eng.active_spool_bytes`.
+priv fn release_slot_spool(mut eng: Engine, s: u64) needs { std.sys.Fs } {
+    if eng.slots[s].req_spool.active {
+        let used = eng.slots[s].req_spool.len
+        if eng.active_spool_bytes >= used {
+            eng.active_spool_bytes = eng.active_spool_bytes - used
+        } else {
+            eng.active_spool_bytes = 0u64
+        }
+    }
+    spool_close(mut eng.slots[s].req_spool)
+}
+
 /// Closes client slot `s` completely and frees all owned FDs/buffers.
 priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let phase = eng.slots[s].phase
@@ -460,7 +475,7 @@ priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) 
     eng.slots[s].u_rx.clear()
     eng.slots[s].u_tx.clear()
     eng.slots[s].req_body.clear()
-    spool_close(mut eng.slots[s].req_spool)
+    release_slot_spool(mut eng, s)
     eng.slots[s].req_fwd_headers.clear()
     let was_admin = eng.slots[s].is_admin
     eng.slots[s].is_admin = false
@@ -515,7 +530,7 @@ priv fn emit_access_log(mut eng: Engine, s: u64, status: u16, bytes_sent: u64) n
 /// Transitions slot `s` to flush a plain-text HTTP error response and close.
 priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, s: u64, status: u16, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     emit_access_log(mut eng, s, status, body.len())
-    spool_close(mut eng.slots[s].req_spool)
+    release_slot_spool(mut eng, s)
     release_slot_resources(mut eng, mut poll, s, false, now)
     eng.stats.requests_failed = eng.stats.requests_failed + 1u64
     eng.slots[s].c_tx.clear()
@@ -531,7 +546,7 @@ priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, s: u64, status: u
 /// Sends RFC 9110 §15.5.6 `405 Method Not Allowed` with mandatory `Allow` header and closes.
 priv fn fail_method_not_allowed(mut eng: Engine, mut poll: std.sys.Poller, s: u64, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     emit_access_log(mut eng, s, 405u16, body.len())
-    spool_close(mut eng.slots[s].req_spool)
+    release_slot_spool(mut eng, s)
     release_slot_resources(mut eng, mut poll, s, false, now)
     eng.stats.requests_failed = eng.stats.requests_failed + 1u64
     eng.slots[s].c_tx.clear()
@@ -552,7 +567,7 @@ priv fn reset_for_next_request(mut eng: Engine, s: u64, now: u64) needs { std.sy
     eng.slots[s].u_rx.clear()
     eng.slots[s].u_tx.clear()
     eng.slots[s].req_body.clear()
-    spool_close(mut eng.slots[s].req_spool)
+    release_slot_spool(mut eng, s)
     eng.slots[s].req_fwd_headers.clear()
     eng.slots[s].req_range_hdr = ""
     eng.slots[s].reproxy_hops = 0u32
@@ -938,31 +953,57 @@ priv fn req_body_len(slot: ConnSlot) -> u64 {
     if slot.req_spool.active { slot.req_spool.len } else { slot.req_body.len() }
 }
 
-/// Appends `chunk` to slot `s`'s request body, spilling to disk when crossing `buffer_threshold_bytes`.
-priv fn push_req_body_bytes(mut eng: Engine, s: u64, chunk: [u8]) -> bool needs { std.sys.Fs } {
+/// Outcome of appending request body bytes (in-memory or disk-spooled).
+@derive(Eq, Show, Copy)
+priv enum SpoolAppendOutcome {
+    Ok
+    CapExceeded
+    IoFailed
+}
+
+/// Appends `chunk` to slot `s`'s request body, spilling to disk when crossing `buffer_threshold_bytes`
+/// while enforcing the engine-wide `max_total_spool_bytes` disk budget.
+priv fn push_req_body_bytes(mut eng: Engine, s: u64, chunk: [u8]) -> SpoolAppendOutcome needs { std.sys.Fs } {
     if chunk.is_empty() {
-        return true
+        return .Ok
     }
+    let max_total = eng.config.limits.max_total_spool_bytes
     if eng.slots[s].req_spool.active {
-        return spool_append(mut eng.slots[s].req_spool, chunk)
+        if max_total > 0u64 && (chunk.len() > max_total || eng.active_spool_bytes > max_total - chunk.len()) {
+            return .CapExceeded
+        }
+        if !spool_append(mut eng.slots[s].req_spool, chunk) {
+            return .IoFailed
+        }
+        eng.active_spool_bytes = eng.active_spool_bytes + chunk.len()
+        return .Ok
     }
     let next_len = eng.slots[s].req_body.len() + chunk.len()
     let threshold = eng.config.limits.buffer_threshold_bytes
     if threshold > 0u64 && next_len > threshold {
+        if max_total > 0u64 && (next_len > max_total || eng.active_spool_bytes > max_total - next_len) {
+            return .CapExceeded
+        }
         eng.spool_seq = eng.spool_seq + 1u64
-        let spilled = spool_open_and_spill(eng.spool_seq, eng.slots[s].req_body.view_of(), chunk)
+        let spilled = spool_open_and_spill(
+            eng.config.limits.spool_dir,
+            eng.spool_seq,
+            eng.slots[s].req_body.view_of(),
+            chunk,
+        )
         match move spilled {
             .Some(sp) => {
                 eng.slots[s].req_body.clear()
                 eng.slots[s].req_spool = move sp
+                eng.active_spool_bytes = eng.active_spool_bytes + next_len
                 eng.stats.req_bodies_spooled = eng.stats.req_bodies_spooled + 1u64
-                true
+                .Ok
             }
-            .None => false
+            .None => .IoFailed
         }
     } else {
         eng.slots[s].req_body.push_bytes(chunk)
-        true
+        .Ok
     }
 }
 
@@ -990,9 +1031,16 @@ priv fn advance_req_body(
                 let chunk = std.bytes.Bytes.with_capacity(take)
                 chunk.push_bytes(eng.slots[s].c_rx.view_of()[0..take])
                 eng.slots[s].c_rx.consume(take)
-                if !push_req_body_bytes(mut eng, s, chunk.view_of()) {
-                    fail_client(mut eng, mut poll, s, 500u16, "request body spool failed\n", now)
-                    return
+                match push_req_body_bytes(mut eng, s, chunk.view_of()) {
+                    .Ok => ()
+                    .CapExceeded => {
+                        fail_client(mut eng, mut poll, s, 503u16, "request body spool capacity exceeded\n", now)
+                        return
+                    }
+                    .IoFailed => {
+                        fail_client(mut eng, mut poll, s, 500u16, "request body spool failed\n", now)
+                        return
+                    }
                 }
                 eng.slots[s].req_body_remaining = need - take
             }
@@ -1014,9 +1062,16 @@ priv fn advance_req_body(
                         let chunk = std.bytes.Bytes.with_capacity(chunk_len)
                         chunk.push_bytes(span.slice(slice))
                         eng.slots[s].c_rx.consume(consumed)
-                        if !push_req_body_bytes(mut eng, s, chunk.view_of()) {
-                            fail_client(mut eng, mut poll, s, 500u16, "chunked body spool failed\n", now)
-                            return
+                        match push_req_body_bytes(mut eng, s, chunk.view_of()) {
+                            .Ok => ()
+                            .CapExceeded => {
+                                fail_client(mut eng, mut poll, s, 503u16, "chunked body spool capacity exceeded\n", now)
+                                return
+                            }
+                            .IoFailed => {
+                                fail_client(mut eng, mut poll, s, 500u16, "chunked body spool failed\n", now)
+                                return
+                            }
                         }
                         continue
                     }
@@ -1252,7 +1307,7 @@ priv fn finish_exchange(
         }
     }
     release_slot_resources(mut eng, mut poll, s, pool_upstream, now)
-    spool_close(mut eng.slots[s].req_spool)
+    release_slot_spool(mut eng, s)
     emit_access_log(mut eng, s, eng.slots[s].resp_status, eng.slots[s].resp_bytes_sent)
     eng.stats.requests_completed = eng.stats.requests_completed + 1u64
 

@@ -106,6 +106,8 @@ pub struct LimitsConfig {
     pub max_connections: u32 = 4096u32
     pub max_body_bytes: u64 = 10_485_760u64
     pub buffer_threshold_bytes: u64 = 65_536u64
+    pub max_total_spool_bytes: u64 = 268_435_456u64
+    pub spool_dir: str = "/tmp"
     pub header_timeout_ms: u64 = 10_000u64
     pub body_timeout_ms: u64 = 30_000u64
     pub idle_timeout_ms: u64 = 60_000u64
@@ -381,6 +383,14 @@ pub fn Config.validate(config: Config) fails { ConfigError } {
             fail ConfigError.new("invalid reproxy mount root_dir: ${m.root_dir}")
         }
     }
+
+    if config.limits.spool_dir.is_empty()
+        || config.limits.spool_dir.byte(0) != '/'
+        || config.limits.spool_dir.contains("..")
+        || !h1.is_valid_header_value_str(config.limits.spool_dir)
+    {
+        fail ConfigError.new("invalid limits.spool_dir: ${config.limits.spool_dir}")
+    }
 }
 
 /// Helper: extracts an array of strings from a TOML table key (returns empty Vec when absent).
@@ -565,6 +575,8 @@ pub fn Config.from_toml(text: str) -> Config fails { ConfigError } {
             max_connections: toml_u32_or(lt, "max_connections", 4096u32)?,
             max_body_bytes: toml_u64_or(lt, "max_body_bytes", 10_485_760u64)?,
             buffer_threshold_bytes: toml_u64_or(lt, "buffer_threshold_bytes", 65_536u64)?,
+            max_total_spool_bytes: toml_u64_or(lt, "max_total_spool_bytes", 268_435_456u64)?,
+            spool_dir: lt.get_str("spool_dir") ?? "/tmp",
             header_timeout_ms: toml_u64_or(lt, "header_timeout_ms", 10_000u64)?,
             body_timeout_ms: toml_u64_or(lt, "body_timeout_ms", 30_000u64)?,
             idle_timeout_ms: toml_u64_or(lt, "idle_timeout_ms", 60_000u64)?,
