@@ -131,6 +131,8 @@ priv fn run_worker(
                 }
             }
             engine.LoopAction.Continue
+        }, { =>
+            let _ = reload_gen.fetch_add(1u64, .AcqRel)
         }) { line =>
             std.sys.Stdio.write_out("$line\n") ?? ()
         }?
@@ -255,9 +257,19 @@ pub fn main() -> u8 needs {
         }
 
         std.sys.Stdio.eprintln("$summary")
+        let admin_reload = std.sync.Atomic.new(0u64)
+        let seen_admin_reload = 0u64
         let stats = provide { LoopbackPeer } {
             eng.serve_controlled_with_log(parsed.drain_ms, false, { =>
-                match std.sys.Signals.try_recv(signals) ?? .None {
+                let sig_ev = std.sys.Signals.try_recv(signals) ?? .None
+                let cur_admin_reload = admin_reload.load(.Acquire)
+                let want_reload = if cur_admin_reload != seen_admin_reload {
+                    seen_admin_reload = cur_admin_reload
+                    true
+                } else {
+                    false
+                }
+                match sig_ev {
                     .Some(.Int) | .Some(.Term) => engine.LoopAction.DrainAndStop
                     .Some(.Hup) => {
                         if parsed.config.is_empty() {
@@ -285,8 +297,39 @@ pub fn main() -> u8 needs {
                             }
                         }
                     }
-                    _ => engine.LoopAction.Continue
+                    _ => {
+                        if want_reload {
+                            if parsed.config.is_empty() {
+                                std.sys.Stdio.eprintln("bloodbal: admin POST /reload ignored (zero-config mode has no --config file)")
+                                engine.LoopAction.Continue
+                            } else {
+                                try {
+                                    let next_cfg = load_config(parsed)?
+                                    let next_summary = format_summary(next_cfg)
+                                    std.sys.Stdio.eprintln("bloodbal: admin POST /reload applied ($next_summary)")
+                                    engine.LoopAction.Reload { config: move next_cfg }
+                                } catch {
+                                    proxy.ConfigError { message } => {
+                                        std.sys.Stdio.eprintln("bloodbal: admin POST /reload rejected (keeping active config): $message")
+                                        engine.LoopAction.ReloadFailed
+                                    }
+                                    std.sys.IoError { .. } => {
+                                        std.sys.Stdio.eprintln("bloodbal: admin POST /reload failed to read config file (keeping active config)")
+                                        engine.LoopAction.ReloadFailed
+                                    }
+                                    std.Malformed { .. } => {
+                                        std.sys.Stdio.eprintln("bloodbal: admin POST /reload rejected invalid UTF-8 (keeping active config)")
+                                        engine.LoopAction.ReloadFailed
+                                    }
+                                }
+                            }
+                        } else {
+                            engine.LoopAction.Continue
+                        }
+                    }
                 }
+            }, { =>
+                let _ = admin_reload.fetch_add(1u64, .AcqRel)
             }) { line =>
                 std.sys.Stdio.write_out("$line\n") ?? ()
             }?

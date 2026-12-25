@@ -12,11 +12,14 @@ priv const KEY_UPPER_Q: u32 = 'Q'
 priv const KEY_C: u32 = 'c'
 priv const KEY_J: u32 = 'j'
 priv const KEY_K: u32 = 'k'
+priv const KEY_F: u32 = 'f'
 priv const KEY_R: u32 = 'r'
+priv const KEY_UPPER_R: u32 = 'R'
 priv const KEY_D: u32 = 'd'
 priv const KEY_PLUS: u32 = '+'
 priv const KEY_EQ: u32 = '='
 priv const KEY_MINUS: u32 = '-'
+priv const SPARKLINE_CAP: u64 = 24u64
 
 /// JSON payload returned by `GET /status`.
 @derive(std.Json, Eq, Show)
@@ -98,10 +101,14 @@ pub struct DashboardState {
     pub target_label: str
     pub status: StatusPayload
     pub rows: Vec<BackendRow>
+    pub pool_names: Vec<str>
+    pub pool_filter: str
     pub selected: u64
     pub prev_requests: u64
     pub prev_sample_ms: u64
     pub rps: u64
+    pub rps_history: Vec<u64>
+    pub ewma_history: Vec<u64>
     pub has_sample: bool
     pub connected: bool
     pub notice: str
@@ -113,17 +120,71 @@ pub fn DashboardState.new(target_label: str) -> DashboardState {
         target_label: target_label.clone(),
         status: StatusPayload {},
         rows: [],
+        pool_names: [],
+        pool_filter: "",
         selected: 0u64,
         prev_requests: 0u64,
         prev_sample_ms: 0u64,
         rps: 0u64,
+        rps_history: [],
+        ewma_history: [],
         has_sample: false,
         connected: false,
         notice: "connecting...",
     }
 }
 
-/// Applies a fresh `/status` and `/pools` snapshot and updates live RPS delta.
+/// Appends `val` to a bounded history ring of up to `SPARKLINE_CAP` entries.
+priv fn push_history(mut hist: Vec<u64>, val: u64) {
+    if hist.len() >= SPARKLINE_CAP {
+        let next: Vec<u64> = Vec.with_capacity(SPARKLINE_CAP)
+        for i in 1u64..hist.len() {
+            next.push(hist[i])
+        }
+        next.push(val)
+        hist = move next
+    } else {
+        hist.push(val)
+    }
+}
+
+/// Renders a Unicode block sparkline (`▁▂▃▄▅▆▇█`) for the last `width` values in `samples`.
+pub fn render_sparkline(samples: Vec<u64>, width: u64) -> str {
+    if samples.is_empty() || width == 0u64 {
+        return "-"
+    }
+    let start = if samples.len() > width { samples.len() - width } else { 0u64 }
+    let peak: u64 = 0u64
+    for i in start..samples.len() {
+        if samples[i] > peak {
+            peak = samples[i]
+        }
+    }
+    let out = ""
+    for i in start..samples.len() {
+        let v = samples[i]
+        let lvl = if peak == 0u64 {
+            0u64
+        } else {
+            let scaled = (v * 7u64) / peak
+            if scaled > 7u64 { 7u64 } else { scaled }
+        }
+        let bar = match lvl {
+            0u64 => "▁"
+            1u64 => "▂"
+            2u64 => "▃"
+            3u64 => "▄"
+            4u64 => "▅"
+            5u64 => "▆"
+            6u64 => "▇"
+            _ => "█"
+        }
+        out.push(bar)
+    }
+    out
+}
+
+/// Applies a fresh `/status` and `/pools` snapshot and updates live RPS/EWMA sparklines.
 pub fn DashboardState.apply_snapshot(
     mut st: DashboardState,
     move status: StatusPayload,
@@ -144,14 +205,21 @@ pub fn DashboardState.apply_snapshot(
     st.has_sample = true
     st.status = move status
     st.connected = true
+    push_history(mut st.rps_history, st.rps)
 
     let rows: Vec<BackendRow> = []
+    let pnames: Vec<str> = []
+    let ewma_sum: u64 = 0u64
+    let ewma_cnt: u64 = 0u64
     for pi in 0u64..pools.pools.len() {
         let po = pools.pools.get_view(pi)
         let .Some(pool) = po else { continue }
+        pnames.push(pool.name.clone())
         for bi in 0u64..pool.backends.len() {
             let bo = pool.backends.get_view(bi)
             let .Some(be) = bo else { continue }
+            ewma_sum = ewma_sum + be.ewma_us
+            ewma_cnt = ewma_cnt + 1u64
             rows.push(BackendRow {
                 pool_name: pool.name.clone(),
                 index: be.index,
@@ -168,12 +236,89 @@ pub fn DashboardState.apply_snapshot(
             })
         }
     }
+    let avg_ewma = if ewma_cnt > 0u64 { ewma_sum / ewma_cnt } else { 0u64 }
+    push_history(mut st.ewma_history, avg_ewma)
+
     st.rows = move rows
-    if st.rows.is_empty() {
-        st.selected = 0u64
-    } else if st.selected >= st.rows.len() {
-        st.selected = st.rows.len() - 1u64
+    st.pool_names = move pnames
+    // Clear pool_filter if the filtered pool was removed on reload.
+    if !st.pool_filter.is_empty() {
+        let still_exists = for i in 0u64..st.pool_names.len() {
+            if st.pool_names[i] == st.pool_filter {
+                break true
+            }
+        } else {
+            false
+        }
+        if !still_exists {
+            st.pool_filter = ""
+        }
     }
+    let vis_count = st.visible_count()
+    if vis_count == 0u64 {
+        st.selected = 0u64
+    } else if st.selected >= vis_count {
+        st.selected = vis_count - 1u64
+    }
+}
+
+/// Number of rows matching the active `pool_filter`.
+pub fn DashboardState.visible_count(st: DashboardState) -> u64 {
+    if st.pool_filter.is_empty() {
+        return st.rows.len()
+    }
+    let c: u64 = 0u64
+    for i in 0u64..st.rows.len() {
+        if st.rows.get_view(i) is .Some(r) {
+            if r.pool_name == st.pool_filter {
+                c = c + 1u64
+            }
+        }
+    }
+    c
+}
+
+/// Maps visible cursor index `vis_idx` to the backing index inside `st.rows`.
+priv fn visible_to_row_index(st: DashboardState, vis_idx: u64) -> Option<u64> {
+    if st.pool_filter.is_empty() {
+        return if vis_idx < st.rows.len() { .Some(vis_idx) } else { .None }
+    }
+    let seen: u64 = 0u64
+    for i in 0u64..st.rows.len() {
+        if st.rows.get_view(i) is .Some(r) {
+            if r.pool_name == st.pool_filter {
+                if seen == vis_idx {
+                    return .Some(i)
+                }
+                seen = seen + 1u64
+            }
+        }
+    }
+    .None
+}
+
+/// Cycles `pool_filter` through `ALL -> pool[0] -> pool[1] -> ... -> ALL`.
+pub fn DashboardState.cycle_pool_filter(mut st: DashboardState) {
+    if st.pool_names.is_empty() {
+        st.pool_filter = ""
+        st.selected = 0u64
+        return
+    }
+    if st.pool_filter.is_empty() {
+        st.pool_filter = st.pool_names[0].clone()
+    } else {
+        let next_filter = ""
+        for i in 0u64..st.pool_names.len() {
+            if st.pool_names[i] == st.pool_filter {
+                if i + 1u64 < st.pool_names.len() {
+                    next_filter = st.pool_names[i + 1u64].clone()
+                }
+                break
+            }
+        }
+        st.pool_filter = move next_filter
+    }
+    st.selected = 0u64
 }
 
 /// Computes integer keep-alive upstream pool reuse percentage (`0..=100`).
@@ -186,26 +331,25 @@ pub fn DashboardState.pool_hit_pct(st: DashboardState) -> u64 {
     }
 }
 
-/// Moves the selected backend cursor down by one row.
+/// Moves the selected backend cursor down by one visible row.
 pub fn DashboardState.select_next(mut st: DashboardState) {
-    if !st.rows.is_empty() && st.selected + 1u64 < st.rows.len() {
+    let vis = st.visible_count()
+    if vis > 0u64 && st.selected + 1u64 < vis {
         st.selected = st.selected + 1u64
     }
 }
 
-/// Moves the selected backend cursor up by one row.
+/// Moves the selected backend cursor up by one visible row.
 pub fn DashboardState.select_prev(mut st: DashboardState) {
     if st.selected > 0u64 {
         st.selected = st.selected - 1u64
     }
 }
 
-/// Builds the admin POST path and human notice for toggling drain on the selected backend.
+/// Builds the admin POST path and human notice for toggling drain on the selected visible backend.
 pub fn DashboardState.selected_drain_action(st: DashboardState) -> Option<(str, str)> {
-    if st.selected >= st.rows.len() {
-        return .None
-    }
-    let ro = st.rows.get_view(st.selected)
+    let .Some(ri) = visible_to_row_index(st, st.selected) else { return .None }
+    let ro = st.rows.get_view(ri)
     let .Some(row) = ro else { return .None }
     if row.draining {
         .Some(("/pools/${row.pool_name}/${row.index}/undrain", "undrained ${row.pool_name}[${row.index}]"))
@@ -214,12 +358,10 @@ pub fn DashboardState.selected_drain_action(st: DashboardState) -> Option<(str, 
     }
 }
 
-/// Builds the admin POST path and human notice for adjusting weight on the selected backend.
+/// Builds the admin POST path and human notice for adjusting weight on the selected visible backend.
 pub fn DashboardState.selected_weight_action(st: DashboardState, delta: i64) -> Option<(str, str)> {
-    if st.selected >= st.rows.len() {
-        return .None
-    }
-    let ro = st.rows.get_view(st.selected)
+    let .Some(ri) = visible_to_row_index(st, st.selected) else { return .None }
+    let ro = st.rows.get_view(ri)
     let .Some(row) = ro else { return .None }
     let next_w: u64 = if delta < 0i64 {
         let sub = (-delta).to_u64()
@@ -308,11 +450,17 @@ pub fn draw_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
             }
             v.row(tui.Box { width: .Fill, gap: 2u8 }) { mut v =>
                 draw_metric(mut v, "ACCEPTED", "${st.status.connections_accepted}", th.text.foreground)
-                draw_metric(mut v, "REPROXY FILE", "${st.status.reproxy_files_served}", th.text.foreground)
-                draw_metric(mut v, "REPROXY URL", "${st.status.reproxy_urls_served}", th.text.foreground)
+                draw_metric(mut v, "REPROXY F/U", "${st.status.reproxy_files_served} / ${st.status.reproxy_urls_served}", th.text.foreground)
+                draw_metric(mut v, "SPOOLED", "${st.status.req_bodies_spooled}", th.text.foreground)
                 draw_metric(mut v, "UPGRADES", "${st.status.upgrades_tunneled}", th.text.foreground)
                 let rel_color = if st.status.reloads_failed > 0u64 { th.warn.foreground } else { th.text.foreground }
                 draw_metric(mut v, "RELOADS", "${st.status.reloads_succeeded} ok / ${st.status.reloads_failed} err", rel_color)
+            }
+            v.row(tui.Box { width: .Fill, gap: 4u8 }) { mut v =>
+                let rps_spark = render_sparkline(st.rps_history, 24u64)
+                let ewma_spark = render_sparkline(st.ewma_history, 24u64)
+                v.text("RPS TREND  $rps_spark", tui.TextOptions { foreground: th.accent.foreground, width: .Fill })
+                v.text("EWMA TREND $ewma_spark", tui.TextOptions { foreground: th.ok.foreground, width: .Fill })
             }
         }
 
@@ -324,8 +472,9 @@ pub fn draw_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
             border_color: th.border,
             padding: tui.Insets.xy(1u8, 0u8),
         }) { mut v =>
+            let pool_hdr = if st.pool_filter.is_empty() { "POOL [ALL]" } else { "POOL [${st.pool_filter}]" }
             v.row(tui.Box { width: .Fill, gap: 1u8 }) { mut v =>
-                v.text("POOL", tui.TextOptions { foreground: th.quiet.foreground, width: .Fixed { cells: 14u16 }, bold: true })
+                v.text_untrusted(pool_hdr, tui.TextOptions { foreground: th.quiet.foreground, width: .Fixed { cells: 16u16 }, bold: true })
                 v.text("IDX", tui.TextOptions { foreground: th.quiet.foreground, width: .Fixed { cells: 4u16 }, bold: true })
                 v.text("BACKEND", tui.TextOptions { foreground: th.quiet.foreground, width: .Fill, bold: true })
                 v.text("STATUS", tui.TextOptions { foreground: th.quiet.foreground, width: .Fixed { cells: 9u16 }, bold: true })
@@ -336,13 +485,18 @@ pub fn draw_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
                 v.text("ERRS", tui.TextOptions { foreground: th.quiet.foreground, width: .Fixed { cells: 6u16 }, align: .End, bold: true })
             }
 
-            if st.rows.is_empty() {
-                v.text("(no upstream backends reported)", tui.TextOptions { foreground: th.quiet.foreground, italic: true })
+            if st.visible_count() == 0u64 {
+                v.text("(no upstream backends match current filter)", tui.TextOptions { foreground: th.quiet.foreground, italic: true })
             } else {
+                let vis_idx: u64 = 0u64
                 for i in 0u64..st.rows.len() {
                     let ro = st.rows.get_view(i)
                     let .Some(row) = ro else { continue }
-                    let is_sel = i == st.selected
+                    if !st.pool_filter.is_empty() && row.pool_name != st.pool_filter {
+                        continue
+                    }
+                    let is_sel = vis_idx == st.selected
+                    vis_idx = vis_idx + 1u64
                     let row_bg = if is_sel { th.selected } else { tui.COLOR_DEFAULT }
                     let (badge, badge_fg) = if row.draining {
                         ("DRAINING", th.warn.foreground)
@@ -355,7 +509,7 @@ pub fn draw_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
                     }
                     let prefix = if is_sel { "> " } else { "  " }
                     v.row(tui.Box { width: .Fill, gap: 1u8, background: row_bg }) { mut v =>
-                        v.text_untrusted("$prefix${row.pool_name}", tui.TextOptions { foreground: th.text.foreground, width: .Fixed { cells: 14u16 }, bold: is_sel })
+                        v.text_untrusted("$prefix${row.pool_name}", tui.TextOptions { foreground: th.text.foreground, width: .Fixed { cells: 16u16 }, bold: is_sel })
                         v.text("${row.index}", tui.TextOptions { foreground: th.quiet.foreground, width: .Fixed { cells: 4u16 } })
                         v.text_untrusted(row.addr, tui.TextOptions { foreground: th.text.foreground, width: .Fill })
                         v.text(badge, tui.TextOptions { foreground: badge_fg, width: .Fixed { cells: 9u16 }, bold: true })
@@ -376,7 +530,7 @@ pub fn draw_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
             padding: tui.Insets.xy(1u8, 0u8),
             justify: .SpaceBetween,
         }) { mut v =>
-            v.text("[j/k ↑/↓] select  [d] drain/undrain  [+/-] weight  [r] refresh  [q] quit", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("[j/k ↑/↓] select  [f] filter  [d] drain  [+/-] weight  [R] reload  [r] refresh  [q] quit", tui.TextOptions { foreground: th.quiet.foreground })
             v.text_untrusted(st.notice, tui.TextOptions { foreground: th.accent.foreground })
         }
     }
@@ -549,6 +703,18 @@ pub fn run_dashboard(
                         } else if code == KEY_K || code == terminal.KEY_UP {
                             st.select_prev()
                             need_redraw = true
+                        } else if code == KEY_F {
+                            st.cycle_pool_filter()
+                            st.notice = if st.pool_filter.is_empty() { "filter: ALL" } else { "filter: ${st.pool_filter}" }
+                            need_redraw = true
+                        } else if code == KEY_UPPER_R {
+                            let res = try admin_http_call(target, "POST", "/reload")
+                            if res.is_ok() {
+                                st.notice = "config reload triggered"
+                            } else {
+                                st.notice = "reload request failed"
+                            }
+                            need_refresh = true
                         } else if code == KEY_R {
                             st.notice = "refreshed"
                             need_refresh = true
@@ -667,6 +833,29 @@ test "pkg/tui TestApp renders bloodbal --top dashboard cleanly" {
     assert app.contains("DRAINING")
     assert app.contains("EJECTED")
     assert app.contains("2.4ms")
+    assert app.contains("RPS TREND")
+    assert app.contains("EWMA TREND")
+    assert app.contains("POOL [ALL]")
     assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+
+    // Test sparkline + multi-pool filter cycling
+    let sp = render_sparkline([0u64, 50u64, 100u64], 8u64)
+    assert sp == "▁▄█"
+
+    let mp_json = "{\"pools\":[{\"name\":\"api\",\"healthy\":1,\"backends\":[{\"index\":0,\"addr\":\"127.0.0.1:3001\",\"weight\":1,\"active_conns\":0,\"consecutive_failures\":0,\"ejected\":false,\"draining\":false,\"active_healthy\":true,\"ewma_us\":200,\"total_requests\":10,\"total_errors\":0}]},{\"name\":\"web\",\"healthy\":0,\"backends\":[{\"index\":0,\"addr\":\"127.0.0.1:4001\",\"weight\":2,\"active_conns\":0,\"consecutive_failures\":0,\"ejected\":false,\"draining\":false,\"active_healthy\":false,\"ewma_us\":400,\"total_requests\":5,\"total_errors\":1}]}]}\n"
+    let s_mp = std.json.decode_bytes<StatusPayload>(std.bytes.of_str(status_json))?
+    let p_mp = std.json.decode_bytes<PoolsPayload>(std.bytes.of_str(mp_json))?
+    st.apply_snapshot(move s_mp, move p_mp, 3000u64)
+    assert st.visible_count() == 2u64
+    st.cycle_pool_filter()
+    assert st.pool_filter == "api" && st.visible_count() == 1u64
+    st.cycle_pool_filter()
+    assert st.pool_filter == "web" && st.visible_count() == 1u64
+    assert st.selected_drain_action() is .Some(("/pools/web/0/drain", _))
+    let _ = app.draw { mut v => draw_dashboard(st, mut v) }
+    assert app.contains("POOL [web]")
+    assert app.contains("UNHEALTHY")
+    st.cycle_pool_filter()
+    assert st.pool_filter == "" && st.visible_count() == 2u64
 }
 

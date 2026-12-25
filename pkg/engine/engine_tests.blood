@@ -521,6 +521,8 @@ test "end-to-end Perlbal admin plane: /status, /pools, /metrics, live drain, und
             // Undrain backend 0 and update its weight to 5 live
             let _ = roundtrip_close(admin_port, "POST /pools/api/0/undrain HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
             let wr = roundtrip_close(admin_port, "POST /pools/api/0/weight/5 HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            let rr = roundtrip_close(admin_port, "POST /reload HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+            assert rr.contains("200 OK") && rr.contains("\"reload_requested\":true")
 
             // Drain backend 1 so next request hits newly-undrained backend 0
             let _ = roundtrip_close(admin_port, "POST /pools/api/1/drain HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
@@ -909,7 +911,7 @@ priv fn run_reuseport_worker(
     }
     eng.serve_controlled_with_log(500u64, true, { =>
         if stop.load(.Acquire) { LoopAction.DrainAndStop } else { LoopAction.Continue }
-    }) { _ => () }?
+    }, { => () }) { _ => () }?
 }
 
 test "end-to-end multi-worker SO_REUSEPORT serves concurrent requests across 2 reactor threads" {

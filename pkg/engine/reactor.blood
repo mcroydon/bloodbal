@@ -183,6 +183,7 @@ pub struct Engine {
     pub pools: Vec<proxy.UpstreamPool>
     pub idle_pool: IdlePool
     pub stats: Stats
+    priv admin_reload_pending: bool
     priv config_gen: u64
     priv spool_seq: u64
     priv health_gen: u64
@@ -213,6 +214,7 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
         pools: move pools,
         idle_pool: IdlePool.new(),
         stats: Stats {},
+        admin_reload_pending: false,
         config_gen: 1u64,
         spool_seq: 0u64,
         health_gen: 0u64,
@@ -2045,8 +2047,8 @@ priv fn sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, now: u64) need
 }
 
 /// Runs the single-poller HTTP/1.1 reverse proxy on `listener` (and optional `admin_listener`),
-/// polling `on_tick()` each slice for live config reloads or graceful drain shutdown, and
-/// emitting formatted access log lines via `on_log`.
+/// polling `on_tick()` each slice for live config reloads or graceful drain shutdown, calling
+/// `on_admin_reload()` when `POST /reload` is received, and emitting access log lines via `on_log`.
 pub fn Engine.serve_full(
     mut eng: Engine,
     move listener: std.os.Fd,
@@ -2054,6 +2056,7 @@ pub fn Engine.serve_full(
     move admin_listener: Option<std.os.Fd>,
     drain_ms: u64,
     on_tick: () -> LoopAction,
+    on_admin_reload: () -> (),
     on_log: (str) -> (),
 ) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
     let nb = try std.sys.Net.set_nonblocking(listener, true)
@@ -2106,6 +2109,10 @@ pub fn Engine.serve_full(
 
     loop {
         let now = now_ms()
+        if eng.admin_reload_pending {
+            eng.admin_reload_pending = false
+            on_admin_reload()
+        }
         if !draining {
             match on_tick() {
                 .Continue => ()
@@ -2233,7 +2240,7 @@ pub fn Engine.serve_with_control(
     drain_ms: u64,
     on_tick: () -> LoopAction,
 ) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
-    eng.serve_full(move listener, is_unix, move admin_listener, drain_ms, on_tick) { _ => () }?
+    eng.serve_full(move listener, is_unix, move admin_listener, drain_ms, on_tick, { => () }) { _ => () }?
 }
 
 /// Runs the single-poller HTTP/1.1 reverse proxy on `listener` (and optional `admin_listener`)
@@ -2262,12 +2269,14 @@ pub fn Engine.serve_listener(
     eng.serve_with_admin(move listener, is_unix, .None, drain_ms, should_stop)?
 }
 
-/// Binds `eng.config.listen` (and optional `eng.config.admin`) and serves with `on_tick` and `on_log`.
+/// Binds `eng.config.listen` (and optional `eng.config.admin`) and serves with `on_tick`,
+/// `on_admin_reload`, and `on_log`.
 pub fn Engine.serve_controlled_with_log(
     mut eng: Engine,
     drain_ms: u64,
     reuse_port: bool,
     on_tick: () -> LoopAction,
+    on_admin_reload: () -> (),
     on_log: (str) -> (),
 ) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
     let admin_fd: Option<std.os.Fd> = match eng.config.admin {
@@ -2285,7 +2294,7 @@ pub fn Engine.serve_controlled_with_log(
         .Tcp { addr: _ } => false
     }
     match move listen_res {
-        .Ok(listener) => eng.serve_full(move listener, is_unix, move admin_fd, drain_ms, on_tick, on_log)?
+        .Ok(listener) => eng.serve_full(move listener, is_unix, move admin_fd, drain_ms, on_tick, on_admin_reload, on_log)?
         .Err(e) => {
             if move admin_fd is .Some(af) {
                 std.sys.Net.close_quiet(move af)
@@ -2301,7 +2310,7 @@ pub fn Engine.serve_controlled(
     drain_ms: u64,
     on_tick: () -> LoopAction,
 ) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
-    eng.serve_controlled_with_log(drain_ms, false, on_tick) { _ => () }?
+    eng.serve_controlled_with_log(drain_ms, false, on_tick, { => () }) { _ => () }?
 }
 
 /// Binds `eng.config.listen` (and optional `eng.config.admin`) and serves until `should_stop()` fires.

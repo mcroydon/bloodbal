@@ -10,6 +10,7 @@
 /// - `POST /pools/<name>/<idx>/drain`         — Drain backend `<idx>` without dropping in-flight work
 /// - `POST /pools/<name>/<idx>/undrain`       — Re-enable backend `<idx>` for traffic
 /// - `POST /pools/<name>/<idx>/weight/<w>`    — Live-adjust backend `<idx>` weight (`w >= 1`)
+/// - `POST /reload`                           — Trigger live configuration reload (same as `SIGHUP`)
 namespace engine
 
 priv fn write_admin_response(mut out: std.bytes.Bytes, status: u16, content_type: str, body: [u8]) {
@@ -294,6 +295,12 @@ pub fn handle_admin_request(
     if method == .Get && path == "/metrics" {
         let body = render_prometheus_metrics(eng, now)
         write_admin_response(mut out, 200u16, "text/plain; version=0.0.4; charset=utf-8", body.view_of())
+        return
+    }
+
+    if method == .Post && path == "/reload" {
+        eng.admin_reload_pending = true
+        write_admin_response(mut out, 200u16, "application/json", std.bytes.of_str("{\"ok\":true,\"reload_requested\":true}\n"))
         return
     }
 

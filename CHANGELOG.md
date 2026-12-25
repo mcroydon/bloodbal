@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Slow-client upload disk spooling**: Buffered request bodies (`Content-Length` or `Chunked`) exceeding `limits.buffer_threshold_bytes` spill to private `0o600` unlinked temp files and stream to upstreams via zero-copy `sendfile_step` (`req_bodies_spooled` exposed in `/status` and `/metrics`).
 - **Structured access logging**: Optional `access_log = "none" | "json" | "combined"` (TOML or `--access-log` CLI flag) with control-character/JSON escaping, latency, bytes sent, backend, and reproxy attribution, emitted via callback so `pkg/engine` remains free of `.Stdio`.
 - **Multi-worker scaling (`--workers N`)**: Parallel `SO_REUSEPORT` reactor worker threads (`std.tasks.PoolTasks`) with coordinated `SIGHUP` reload and graceful `SIGINT`/`SIGTERM` drain.
+- **`--top` TUI upgrades & `POST /reload`**: Added live RPS and mean EWMA sparklines, pool filter cycling (`f`), `SPOOLED` KPI, `UNHEALTHY` active health badge, and one-key live config reload (`R` → `POST /reload`) working in both single-worker and multi-worker modes.
 
 ## [0.1.0] — 2026-12-25
 
