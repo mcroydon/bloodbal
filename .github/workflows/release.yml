@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Release Binary (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target_name: bloodbal-macos-arm64
+          - os: ubuntu-24.04
+            target_name: bloodbal-linux-x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood toolchain (pinned to workspace.blood)
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          PIN=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n1)
+          echo "BLOOD_TOOLCHAIN=$PIN" >> "$GITHUB_ENV"
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Verify tests and check
+        run: |
+          blood check
+          blood test --seeds 512
+          blood test
+
+      - name: Build optimized release binary
+        run: |
+          mkdir -p dist
+          blood build bloodbal.main --opt 3 --lto thin -o "dist/${{ matrix.target_name }}"
+          chmod +x "dist/${{ matrix.target_name }}"
+
+      - name: Verify binary with example config and RFC 9112 probes
+        run: |
+          ./dist/${{ matrix.target_name }} -c examples/bloodbal.toml --check-config
+          python3 conformance/runners/rfc9112_probe.py "./dist/${{ matrix.target_name }}"
+
+      - name: Compute SHA256 checksum
+        run: |
+          cd dist
+          shasum -a 256 "${{ matrix.target_name }}" > "${{ matrix.target_name }}.sha256"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target_name }}
+          path: |
+            dist/${{ matrix.target_name }}
+            dist/${{ matrix.target_name }}.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS.txt
+          ls -la
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PIN=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n1)
+          gh release create "${{ github.ref_name }}" \
+            dist/bloodbal-macos-arm64 \
+            dist/bloodbal-linux-x86_64 \
+            dist/SHA256SUMS.txt \
+            --title "bloodbal ${{ github.ref_name }}" \
+            --generate-notes \
+            --notes "Built and verified with Blood \`$PIN\` (zero crypto, zero \`unsafe\`, MIT licensed)."
