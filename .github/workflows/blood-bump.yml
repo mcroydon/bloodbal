@@ -18,35 +18,46 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - name: Install Clang on Linux
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld
-
-      - name: Install latest Blood toolchain
-        run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
-          rm -f install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-
-      - name: Detect pinned vs latest Blood version
+      - name: Detect pinned vs latest Blood release
         id: versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           CURRENT=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n1)
-          LATEST=$(BLOOD_TOOLCHAIN=local blood --version | awk '{print $2}')
-          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
-          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          LATEST=$(gh api repos/anomalyco/blood/releases/latest --jq '.tag_name | ltrimstr("v")')
+          if [[ ! "$CURRENT" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::invalid pinned toolchain version: $CURRENT"
+            exit 1
+          fi
+          if [[ ! "$LATEST" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::invalid latest release version: $LATEST"
+            exit 1
+          fi
+          printf 'current=%s\n' "$CURRENT" >> "$GITHUB_OUTPUT"
+          printf 'latest=%s\n' "$LATEST" >> "$GITHUB_OUTPUT"
           echo "Pinned: $CURRENT | Latest: $LATEST"
           if [ "$CURRENT" = "$LATEST" ]; then
             echo "needs_bump=false" >> "$GITHUB_OUTPUT"
           else
             echo "needs_bump=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Install Clang on Linux
+        if: steps.versions.outputs.needs_bump == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Setup latest Blood toolchain
+        if: steps.versions.outputs.needs_bump == 'true'
+        uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
+        with:
+          version: ${{ steps.versions.outputs.latest }}
 
       - name: Bump pin, update lockfile, and verify
         if: steps.versions.outputs.needs_bump == 'true'
@@ -56,13 +67,18 @@ jobs:
           CURRENT: ${{ steps.versions.outputs.current }}
           LATEST: ${{ steps.versions.outputs.latest }}
         run: |
-          set -o pipefail
+          set -euo pipefail
+          LOG_FILE="${RUNNER_TEMP}/blood-bump.log"
           {
             echo "=== Updating toolchain pin $CURRENT -> $LATEST ==="
             BLOOD_TOOLCHAIN="$LATEST" blood toolchain use "$LATEST"
             BLOOD_TOOLCHAIN="$LATEST" blood pkg update
             BLOOD_TOOLCHAIN="$LATEST" blood pkg fetch
-            sed -i "s/$CURRENT/$LATEST/g" SECURITY.md
+            python3 -c '
+          import os, pathlib
+          p = pathlib.Path("SECURITY.md")
+          p.write_text(p.read_text().replace(os.environ["CURRENT"], os.environ["LATEST"]))
+          '
 
             echo "=== blood check ==="
             BLOOD_TOOLCHAIN="$LATEST" blood check
@@ -86,7 +102,7 @@ jobs:
 
             echo "=== RFC 9112 black-box conformance ==="
             python3 conformance/runners/rfc9112_probe.py ./target/bloodbal
-          } 2>&1 | tee /tmp/blood-bump.log
+          } 2>&1 | tee "$LOG_FILE"
 
       - name: Open or update bump PR on success
         if: steps.versions.outputs.needs_bump == 'true' && steps.verify.outcome == 'success'
@@ -95,6 +111,7 @@ jobs:
           CURRENT: ${{ steps.versions.outputs.current }}
           LATEST: ${{ steps.versions.outputs.latest }}
         run: |
+          set -euo pipefail
           BRANCH="chore/blood-$LATEST"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -132,21 +149,24 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CURRENT: ${{ steps.versions.outputs.current }}
           LATEST: ${{ steps.versions.outputs.latest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          set -euo pipefail
           TITLE="Blood $LATEST upgrade check failed (currently on $CURRENT)"
           EXISTING=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')
           if [ -n "$EXISTING" ]; then
             echo "Tracking issue #$EXISTING already open; skipping duplicate."
             exit 0
           fi
-          TAIL_LOG=$(tail -n 80 /tmp/blood-bump.log || true)
+          LOG_FILE="${RUNNER_TEMP}/blood-bump.log"
+          TAIL_LOG=$(tail -n 80 "$LOG_FILE" 2>/dev/null || true)
           gh issue create \
             --title "$TITLE" \
             --body "$(cat <<EOF
           Blood \`$LATEST\` is available, but upgrading from \`$CURRENT\` failed verification.
 
           - Release notes: https://github.com/anomalyco/blood/releases/tag/v$LATEST
-          - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          - Workflow run: $RUN_URL
 
           ### Log tail
           \`\`\`text

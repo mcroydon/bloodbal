@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -23,7 +23,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Clang on Linux
         if: runner.os == 'Linux'
@@ -31,14 +31,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld
 
-      - name: Install Blood toolchain (pinned to workspace.blood)
-        run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
-          rm -f install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          PIN=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n1)
-          echo "BLOOD_TOOLCHAIN=$PIN" >> "$GITHUB_ENV"
+      - name: Setup Blood toolchain (pinned to workspace.blood)
+        uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
 
       - name: Fetch locked dependencies
         run: blood pkg fetch
@@ -50,23 +44,29 @@ jobs:
           blood test
 
       - name: Build optimized release binary
+        env:
+          TARGET_NAME: ${{ matrix.target_name }}
         run: |
           mkdir -p dist
-          blood build bloodbal.main --opt 3 --lto thin -o "dist/${{ matrix.target_name }}"
-          chmod +x "dist/${{ matrix.target_name }}"
+          blood build bloodbal.main --opt 3 --lto thin -o "dist/$TARGET_NAME"
+          chmod +x "dist/$TARGET_NAME"
 
       - name: Verify binary with example config and RFC 9112 probes
+        env:
+          TARGET_NAME: ${{ matrix.target_name }}
         run: |
-          ./dist/${{ matrix.target_name }} -c examples/bloodbal.toml --check-config
-          python3 conformance/runners/rfc9112_probe.py "./dist/${{ matrix.target_name }}"
+          "./dist/$TARGET_NAME" -c examples/bloodbal.toml --check-config
+          python3 conformance/runners/rfc9112_probe.py "./dist/$TARGET_NAME"
 
       - name: Compute SHA256 checksum
+        env:
+          TARGET_NAME: ${{ matrix.target_name }}
         run: |
           cd dist
-          shasum -a 256 "${{ matrix.target_name }}" > "${{ matrix.target_name }}.sha256"
+          shasum -a 256 "$TARGET_NAME" > "${TARGET_NAME}.sha256"
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target_name }}
           path: |
@@ -77,13 +77,15 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -97,12 +99,13 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           PIN=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n1)
-          gh release create "${{ github.ref_name }}" \
+          gh release create "$RELEASE_TAG" \
             dist/bloodbal-macos-arm64 \
             dist/bloodbal-linux-x86_64 \
             dist/SHA256SUMS.txt \
-            --title "bloodbal ${{ github.ref_name }}" \
+            --title "bloodbal $RELEASE_TAG" \
             --generate-notes \
             --notes "Built and verified with Blood \`$PIN\` (zero crypto, zero \`unsafe\`, MIT licensed)."

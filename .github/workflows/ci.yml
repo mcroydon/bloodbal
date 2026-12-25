@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: Build, Test & RFC 9112 Conformance (${{ matrix.os }})
@@ -16,7 +19,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Clang on Linux
         if: runner.os == 'Linux'
@@ -24,14 +27,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld
 
-      - name: Install Blood toolchain (pinned to workspace.blood)
-        run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
-          rm -f install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          PIN=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n1)
-          echo "BLOOD_TOOLCHAIN=$PIN" >> "$GITHUB_ENV"
+      - name: Setup Blood toolchain (pinned to workspace.blood)
+        uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
 
       - name: Verify toolchain version
         run: blood --version
