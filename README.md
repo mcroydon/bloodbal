@@ -103,15 +103,35 @@ Reproduce with `blood bench` and `python3 bench/bench_proxy.py ./target/bloodbal
 | Normal proxy body relay (4 MiB × 4 clients) | `1,697.9 MB/s` (`424.5 req/s`) | `9.4 ms` P50 / `10.1 ms` P99 |
 | Perlbal `X-Reproxy-File` `sendfile` (4 MiB × 4 clients) | **`7,747.0 MB/s`** (`1,936.8 req/s`, **4.56× faster**) | `2.0 ms` P50 / `2.9 ms` P99 |
 
-## Development & Conformance
+## Testing, Conformance & Coverage
+
+Because Blood is pre-alpha and any runtime trap (`bounds_check`, integer overflow, invalid UTF-8 slice) terminates the proxy process, `bloodbal` treats testing and protocol conformance as layered defense-in-depth — enforced in CI on both **Linux (`ubuntu-24.04`)** and **macOS (`macos-15`)**:
+
+1. **Compile-time safety & capability gates (`blood check`, `blood lint`)**
+   - Verifies ownership, linear resource consumption (every `Fd`, `SignalWatcher`, and `WakeChannel` closed on every path), and least-privilege `caps` containment ([ADR-0005](docs/decisions/ADR-0005-capability-containment.md)). CI enforces **0 workspace lint findings**.
+2. **Pure sans-I/O unit & security suites (`pkg/h1`, `pkg/proxy`, `caps: []`)**
+   - Deterministic offline tests covering RFC 9112/9110 framing, smuggling vectors (`CL.TE`, `TE.CL`, `obs-fold`, bare CR/LF, duplicate/signed/overflowing `Content-Length`, obfuscated `Transfer-Encoding`, `Host`/URI authority mismatches, `Via` self-loops, unknown `Expect` → `417`), hop-by-hop header hygiene, HAProxy PROXY protocol v1/v2, CIDR ACL precedence, load-balancing algorithms, health thresholds, and reproxy mount/SSRF boundaries.
+3. **Seeded fuzz & property tests (`blood test --seeds 512`)**
+   - `std.Tape` fuzzers feed arbitrary raw bytes into request, response, chunked, PROXY protocol, Range, and host/path parsers asserting **zero runtime traps**, alongside chunked encode→decode round-trip properties at arbitrary split boundaries.
+4. **Live loopback E2E & headless TUI suites (`pkg/engine`, `app`)**
+   - 54 total Blood tests including live loopback integration tests for keep-alive `IdlePool` reuse, `100-continue` + chunked framing, `103 Early Hints` + `Max-Forwards`, `X-Reproxy-File` (`sendfile`, `206`/`416`, escape denial), `X-Reproxy-URL` (+ metadata SSRF block), blind `101 Upgrade` tunneling, active HTTP health checks, slow-client upload disk spooling, live config hot-reload, `SO_REUSEPORT` multi-worker scaling, and headless `pkg/tui` (`tui.TestApp` + `tui.lint_layout`) rendering.
+5. **Black-box RFC 9112 / RFC 9110 wire probes ([conformance/runners/rfc9112_probe.py](conformance/runners/rfc9112_probe.py))**
+   - 38 raw-socket probes run directly against the compiled `--opt 3 --lto thin` binary on every CI run and release build, verifying exact HTTP status codes, header scrubbing, admin endpoints, and zero process traps.
+6. **Third-party MIT conformance verification**
+   - Validated against MIT-licensed external HTTP/1.1 test suites — including `http-arena/Http11Probe` (155 live smuggling, malformed-input, normalization, and compliance cases) and `nodejs/llhttp` strict request fixtures — with regressions folded permanently into `rfc9112_probe.py`.
+
+For requirement-by-requirement RFC coverage (including intentional non-goals like RFC 9111 caching and known pre-alpha caveats like `ADR-0006` direct-TCP `peer_addr`), see [docs/rfc-matrix.md](docs/rfc-matrix.md), [ROADMAP.md](ROADMAP.md), and [SECURITY.md](SECURITY.md).
+
+### Running the Full Suite Locally
 
 ```sh
 blood pkg fetch
+blood check
 blood test --seeds 512
 blood test
-blood check
 blood lint
 blood bench
+blood build bloodbal.main --opt 3 --lto thin -o target/bloodbal
 python3 conformance/runners/rfc9112_probe.py ./target/bloodbal
 python3 bench/bench_proxy.py ./target/bloodbal
 ```
