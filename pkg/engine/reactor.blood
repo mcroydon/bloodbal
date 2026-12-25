@@ -1318,7 +1318,7 @@ priv fn try_parse_request(
             }
             let wire = eng.slots[s].c_rx.view_of()
             // RFC 9110 §7.6.3: Reject forwarding loops when our own Via pseudonym is already present.
-            if h1.has_via_pseudonym(eng.scratch_headers, wire, eng.config.pseudonym) {
+            if meta.has_via && h1.has_via_pseudonym(eng.scratch_headers, wire, eng.config.pseudonym) {
                 fail_client(mut eng, mut poll, s, 508u16, "proxy forwarding loop detected\n", now)
                 return
             }
@@ -1407,7 +1407,7 @@ priv fn try_parse_request(
                 let want_log = eng.config.access_log != .None
                 let want_range = pool_idx.to_u64() < eng.pools.len() && eng.pools[pool_idx.to_u64()].allow_reproxy
                 let range_str = if want_range {
-                    match h1.find_header(eng.scratch_headers, wire, "range") {
+                    match meta.range_span {
                         .Some(sp) => std.bytes.to_str(sp.slice(wire)) ?? ""
                         .None => ""
                     }
@@ -1494,7 +1494,7 @@ priv fn try_parse_request(
             }
             fwd.push(h1.OwnedHeader.new("Via", h1.format_via_hop(meta.version, eng.config.pseudonym)))
 
-            let range_str = match h1.find_header(eng.scratch_headers, wire, "range") {
+            let range_str = match meta.range_span {
                 .Some(sp) => std.bytes.to_str(sp.slice(wire)) ?? ""
                 .None => ""
             }
@@ -1757,93 +1757,95 @@ priv fn try_parse_response(
             let same_gen = eng.slots[s].upstream_gen == eng.config_gen
             let upstream_allow_reproxy = !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() && eng.pools[pidx].allow_reproxy
 
-            // 1. Evaluate Perlbal internal reproxy (`X-Reproxy-File` / `X-Accel-Redirect` / `X-Reproxy-URL`).
-            let decision = proxy.evaluate_reproxy(
-                eng.reproxy,
-                eng.scratch_headers,
-                wire,
-                upstream_allow_reproxy,
-                eng.slots[s].reproxy_hops,
-            )
-            match move decision {
-                .Denied { reason: _ } => {
-                    // Never leak internal reproxy URLs or mount paths to the client.
-                    if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
-                        let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
-                        eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
-                    }
-                    fail_client(mut eng, mut poll, s, 502u16, "reproxy policy denied\n", now)
-                    return
-                }
-                .File { mount_root, relative_path: _, full_path } => {
-                    // Release/pool the app worker socket immediately — Perlbal's flagship win!
-                    let no_extra = eng.slots[s].u_rx.len() == meta.head_len
-                    let can_pool = meta.keep_alive && no_extra && (meta.framing == .None || meta.framing == .ContentLength { len: 0u64 })
-                    if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
-                        let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
-                        eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
-                    }
-                    release_slot_resources(mut eng, mut poll, s, can_pool, now)
-                    eng.slots[s].u_rx.clear()
-
-                    let range_opt: Option<[u8]> = if eng.slots[s].req_range_hdr.is_empty() {
-                        .None
-                    } else {
-                        .Some(std.bytes.of_str(eng.slots[s].req_range_hdr))
-                    }
-                    let opened = open_reproxy_file(
-                        mount_root,
-                        full_path,
-                        range_opt,
-                        eng.slots[s].req_keep_alive,
-                        eng.config.pseudonym,
-                    )
-                    match move opened {
-                        .Ready { head: fhead, stream } => {
-                            eng.stats.reproxy_files_served = eng.stats.reproxy_files_served + 1u64
-                            eng.slots[s].reproxy_kind = "file"
-                            eng.slots[s].resp_status = if eng.slots[s].req_range_hdr.is_empty() { 200u16 } else { 206u16 }
-                            eng.slots[s].resp_bytes_sent = stream.remaining
-                            eng.slots[s].c_tx.push_bytes(fhead.view_of())
-                            eng.slots[s].file_stream = stream
-                            eng.slots[s].has_file = true
-                            eng.slots[s].phase = .SendFile
-                            eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
-                            drive_send_file(mut eng, mut poll, s, now)
+            // 1. Evaluate Perlbal internal reproxy ONLY when a reproxy header was seen during parse.
+            if meta.has_reproxy {
+                let decision = proxy.evaluate_reproxy(
+                    eng.reproxy,
+                    eng.scratch_headers,
+                    wire,
+                    upstream_allow_reproxy,
+                    eng.slots[s].reproxy_hops,
+                )
+                match move decision {
+                    .Denied { reason: _ } => {
+                        // Never leak internal reproxy URLs or mount paths to the client.
+                        if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
+                            let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
+                            eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
                         }
-                        .ErrorResponse { response } => {
-                            eng.slots[s].c_tx.push_bytes(response.view_of())
-                            let _ = flush_buf(eng.slots[s].client_fd, mut eng.slots[s].c_tx)
-                            if eng.slots[s].c_tx.is_empty() && eng.slots[s].req_keep_alive {
-                                finish_exchange(mut eng, mut poll, s, false, now)
-                            } else if eng.slots[s].c_tx.is_empty() {
-                                close_slot(mut eng, mut poll, s, now)
-                            } else {
-                                eng.slots[s].phase = .FlushAndClose
+                        fail_client(mut eng, mut poll, s, 502u16, "reproxy policy denied\n", now)
+                        return
+                    }
+                    .File { mount_root, relative_path: _, full_path } => {
+                        // Release/pool the app worker socket immediately — Perlbal's flagship win!
+                        let no_extra = eng.slots[s].u_rx.len() == meta.head_len
+                        let can_pool = meta.keep_alive && no_extra && (meta.framing == .None || meta.framing == .ContentLength { len: 0u64 })
+                        if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
+                            let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
+                            eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
+                        }
+                        release_slot_resources(mut eng, mut poll, s, can_pool, now)
+                        eng.slots[s].u_rx.clear()
+
+                        let range_opt: Option<[u8]> = if eng.slots[s].req_range_hdr.is_empty() {
+                            .None
+                        } else {
+                            .Some(std.bytes.of_str(eng.slots[s].req_range_hdr))
+                        }
+                        let opened = open_reproxy_file(
+                            mount_root,
+                            full_path,
+                            range_opt,
+                            eng.slots[s].req_keep_alive,
+                            eng.config.pseudonym,
+                        )
+                        match move opened {
+                            .Ready { head: fhead, stream } => {
+                                eng.stats.reproxy_files_served = eng.stats.reproxy_files_served + 1u64
+                                eng.slots[s].reproxy_kind = "file"
+                                eng.slots[s].resp_status = if eng.slots[s].req_range_hdr.is_empty() { 200u16 } else { 206u16 }
+                                eng.slots[s].resp_bytes_sent = stream.remaining
+                                eng.slots[s].c_tx.push_bytes(fhead.view_of())
+                                eng.slots[s].file_stream = stream
+                                eng.slots[s].has_file = true
+                                eng.slots[s].phase = .SendFile
+                                eng.slots[s].deadline_ms = now + eng.config.limits.body_timeout_ms
+                                drive_send_file(mut eng, mut poll, s, now)
+                            }
+                            .ErrorResponse { response } => {
+                                eng.slots[s].c_tx.push_bytes(response.view_of())
+                                let _ = flush_buf(eng.slots[s].client_fd, mut eng.slots[s].c_tx)
+                                if eng.slots[s].c_tx.is_empty() && eng.slots[s].req_keep_alive {
+                                    finish_exchange(mut eng, mut poll, s, false, now)
+                                } else if eng.slots[s].c_tx.is_empty() {
+                                    close_slot(mut eng, mut poll, s, now)
+                                } else {
+                                    eng.slots[s].phase = .FlushAndClose
+                                }
                             }
                         }
+                        return
                     }
-                    return
-                }
-                .Url { host, port, path_and_query } => {
-                    let no_extra = eng.slots[s].u_rx.len() == meta.head_len
-                    let can_pool = meta.keep_alive && no_extra && (meta.framing == .None || meta.framing == .ContentLength { len: 0u64 })
-                    if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
-                        let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
-                        eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
+                    .Url { host, port, path_and_query } => {
+                        let no_extra = eng.slots[s].u_rx.len() == meta.head_len
+                        let can_pool = meta.keep_alive && no_extra && (meta.framing == .None || meta.framing == .ContentLength { len: 0u64 })
+                        if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
+                            let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
+                            eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
+                        }
+                        release_slot_resources(mut eng, mut poll, s, can_pool, now)
+                        eng.slots[s].u_rx.clear()
+                        eng.slots[s].reproxy_hops = eng.slots[s].reproxy_hops + 1u32
+                        eng.slots[s].is_reproxy_url = true
+                        eng.slots[s].reproxy_host = move host
+                        eng.slots[s].reproxy_port = port
+                        eng.slots[s].reproxy_target = move path_and_query
+                        eng.slots[s].reproxy_kind = "url"
+                        start_upstream_attempt(mut eng, mut poll, s, .None, now)
+                        return
                     }
-                    release_slot_resources(mut eng, mut poll, s, can_pool, now)
-                    eng.slots[s].u_rx.clear()
-                    eng.slots[s].reproxy_hops = eng.slots[s].reproxy_hops + 1u32
-                    eng.slots[s].is_reproxy_url = true
-                    eng.slots[s].reproxy_host = move host
-                    eng.slots[s].reproxy_port = port
-                    eng.slots[s].reproxy_target = move path_and_query
-                    eng.slots[s].reproxy_kind = "url"
-                    start_upstream_attempt(mut eng, mut poll, s, .None, now)
-                    return
+                    .None => ()
                 }
-                .None => ()
             }
 
             // 2. Blind `101 Switching Protocols` Upgrade splice (zero crypto!).

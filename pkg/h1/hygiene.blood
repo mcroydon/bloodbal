@@ -5,37 +5,66 @@
 namespace h1
 
 /// True if `name` is a standard RFC 9110 §7.6.1 (or legacy `Proxy-Connection`) hop-by-hop header.
+/// Dispatches by length & first byte so unrelated headers exit in O(1) without scanning strings.
 pub fn is_hop_by_hop_name(name: [u8]) -> bool {
-    eq_ignore_ascii_case_str(name, "connection")
-        || eq_ignore_ascii_case_str(name, "keep-alive")
-        || eq_ignore_ascii_case_str(name, "proxy-authenticate")
-        || eq_ignore_ascii_case_str(name, "proxy-authorization")
-        || eq_ignore_ascii_case_str(name, "proxy-connection")
-        || eq_ignore_ascii_case_str(name, "te")
-        || eq_ignore_ascii_case_str(name, "trailers")
-        || eq_ignore_ascii_case_str(name, "transfer-encoding")
-        || eq_ignore_ascii_case_str(name, "upgrade")
+    let n = name.len()
+    if n < 2u64 || n > 19u64 {
+        return false
+    }
+    let f = ascii_lower(name[0])
+    match n {
+        2u64 => f == 't' && eq_ignore_ascii_case_str(name, "te")
+        7u64 => f == 'u' && eq_ignore_ascii_case_str(name, "upgrade")
+        8u64 => f == 't' && eq_ignore_ascii_case_str(name, "trailers")
+        10u64 => (f == 'c' && eq_ignore_ascii_case_str(name, "connection"))
+            || (f == 'k' && eq_ignore_ascii_case_str(name, "keep-alive"))
+        16u64 => f == 'p' && eq_ignore_ascii_case_str(name, "proxy-connection")
+        17u64 => f == 't' && eq_ignore_ascii_case_str(name, "transfer-encoding")
+        18u64 => f == 'p' && eq_ignore_ascii_case_str(name, "proxy-authenticate")
+        19u64 => f == 'p' && eq_ignore_ascii_case_str(name, "proxy-authorization")
+        _ => false
+    }
 }
 
 /// True if `name` is an internal reproxy control header (Perlbal `X-Reproxy-*`, Nginx `X-Accel-Redirect`,
 /// or `X-Sendfile`) that must be stripped on client ingress and client egress (ADR-0007).
 pub fn is_reproxy_header_name(name: [u8]) -> bool {
-    eq_ignore_ascii_case_str(name, "x-reproxy-url")
-        || eq_ignore_ascii_case_str(name, "x-reproxy-file")
-        || eq_ignore_ascii_case_str(name, "x-reproxy-service")
-        || eq_ignore_ascii_case_str(name, "x-reproxy-cache-for")
-        || eq_ignore_ascii_case_str(name, "x-accel-redirect")
-        || eq_ignore_ascii_case_str(name, "x-sendfile")
+    let n = name.len()
+    if n < 10u64 || n > 19u64 || ascii_lower(name[0]) != 'x' {
+        return false
+    }
+    match n {
+        10u64 => eq_ignore_ascii_case_str(name, "x-sendfile")
+        13u64 => eq_ignore_ascii_case_str(name, "x-reproxy-url")
+        14u64 => eq_ignore_ascii_case_str(name, "x-reproxy-file")
+        16u64 => eq_ignore_ascii_case_str(name, "x-accel-redirect")
+        17u64 => eq_ignore_ascii_case_str(name, "x-reproxy-service")
+        19u64 => eq_ignore_ascii_case_str(name, "x-reproxy-cache-for")
+        _ => false
+    }
 }
 
 /// True if `name` is a client-identity forwarding header that must be stripped from untrusted peers.
 pub fn is_forwarded_header_name(name: [u8]) -> bool {
-    eq_ignore_ascii_case_str(name, "forwarded")
-        || eq_ignore_ascii_case_str(name, "x-forwarded-for")
-        || eq_ignore_ascii_case_str(name, "x-forwarded-proto")
-        || eq_ignore_ascii_case_str(name, "x-forwarded-host")
-        || eq_ignore_ascii_case_str(name, "x-forwarded-port")
-        || eq_ignore_ascii_case_str(name, "x-real-ip")
+    let n = name.len()
+    if n < 9u64 || n > 17u64 {
+        return false
+    }
+    let f = ascii_lower(name[0])
+    if f == 'f' {
+        return n == 9u64 && eq_ignore_ascii_case_str(name, "forwarded")
+    }
+    if f != 'x' {
+        return false
+    }
+    match n {
+        9u64 => eq_ignore_ascii_case_str(name, "x-real-ip")
+        15u64 => eq_ignore_ascii_case_str(name, "x-forwarded-for")
+        16u64 => eq_ignore_ascii_case_str(name, "x-forwarded-host")
+            || eq_ignore_ascii_case_str(name, "x-forwarded-port")
+        17u64 => eq_ignore_ascii_case_str(name, "x-forwarded-proto")
+        _ => false
+    }
 }
 
 /// True if `name` is listed as a connection-option token in any `Connection:` header of `headers`

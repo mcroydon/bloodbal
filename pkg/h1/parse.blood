@@ -10,15 +10,69 @@
 /// - Zero runtime traps on arbitrary input bytes (all indexing guarded, checked arithmetic).
 namespace h1
 
-/// RFC 9110 §5.6.2 token character (`tchar`).
+/// 256-byte RFC 9110 §5.6.2 `tchar` lookup table (1 = valid tchar, 0 = invalid).
+priv const TCHAR_LUT: [u8; 256] = [
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,1u8,0u8,1u8,1u8,1u8,1u8,1u8,0u8,0u8,1u8,1u8,0u8,1u8,1u8,0u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,0u8,0u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,1u8,0u8,1u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+]
+
+/// 256-byte RFC 9110 §5.5 `field-value` lookup table (HTAB, SP..=0x7E, 0x80..=0xFF).
+priv const FVAL_LUT: [u8; 256] = [
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+]
+
+/// 256-byte RFC 3986 unreserved hostname byte lookup table (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+priv const HOST_REG_LUT: [u8; 256] = [
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,1u8,1u8,0u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,0u8,0u8,0u8,1u8,
+    0u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,0u8,0u8,1u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+]
+
+/// RFC 9110 §5.6.2 token character (`tchar`), O(1) lookup table.
 pub fn is_tchar(b: u8) -> bool {
-    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
-        true
-    } else {
-        b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
-            || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`'
-            || b == '|' || b == '~'
-    }
+    TCHAR_LUT[b.to_u64()] != 0u8
 }
 
 /// RFC 5234 visible ASCII character (`VCHAR`, `0x21..=0x7E`).
@@ -31,10 +85,10 @@ pub fn is_ows(b: u8) -> bool {
     b == ' ' || b == '\t'
 }
 
-/// RFC 9110 §5.5 permitted `field-value` octet (`HTAB`, `SP`, `VCHAR`, or `obs-text` `0x80..=0xFF`).
+/// RFC 9110 §5.5 permitted `field-value` octet (`HTAB`, `SP`, `VCHAR`, or `obs-text` `0x80..=0xFF`), O(1) lookup table.
 /// Strictly forbids NUL (`0x00`), bare CR/LF, all other CTLs (`0x01..=0x08`, `0x0A..=0x1F`), and DEL (`0x7F`).
 pub fn is_field_value_byte(b: u8) -> bool {
-    b == '\t' || (b >= 0x20u8 && b <= 0x7Eu8) || b >= 0x80u8
+    FVAL_LUT[b.to_u64()] != 0u8
 }
 
 /// Lowercases an ASCII uppercase letter; leaves all other bytes unchanged.
@@ -270,15 +324,9 @@ priv fn extract_absolute_authority(target: [u8]) -> Span {
     Span.new(7u64, end)
 }
 
-/// RFC 3986 unreserved hostname byte (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+/// RFC 3986 unreserved hostname byte (`ALPHA / DIGIT / "-" / "." / "_" / "~"`), O(1) lookup table.
 priv fn is_host_reg_byte(c: u8) -> bool {
-    (c >= 'a' && c <= 'z')
-        || (c >= 'A' && c <= 'Z')
-        || (c >= '0' && c <= '9')
-        || c == '-'
-        || c == '.'
-        || c == '_'
-        || c == '~'
+    HOST_REG_LUT[c.to_u64()] != 0u8
 }
 
 /// Permitted byte inside a bracketed IPv6 literal (`HEXDIG / ":" / "."`).
@@ -353,6 +401,9 @@ priv struct HeaderScanMeta {
     conn_upgrade: bool
     has_custom_connection: bool
     has_upgrade_header: bool
+    has_via: bool
+    has_reproxy: bool
+    range_span: Option<Span>
     expects_continue: bool
     head_end: u64
 }
@@ -418,6 +469,9 @@ priv fn parse_headers_into(buf: [u8], start: u64, limits: Limits, is_request: bo
     let conn_upgrade = false
     let has_custom_connection = false
     let has_upgrade_header = false
+    let has_via = false
+    let has_reproxy = false
+    let range_span: Option<Span> = .None
     let expects_continue = false
 
     loop (pos: u64 = start) {
@@ -438,6 +492,9 @@ priv fn parse_headers_into(buf: [u8], start: u64, limits: Limits, is_request: bo
                             conn_upgrade,
                             has_custom_connection,
                             has_upgrade_header,
+                            has_via,
+                            has_reproxy,
+                            range_span,
                             expects_continue,
                             head_end: next,
                         }
@@ -490,8 +547,10 @@ priv fn parse_headers_into(buf: [u8], start: u64, limits: Limits, is_request: bo
                 let name_bytes = buf[name_span.start..name_span.end]
                 let val_bytes = buf[val_span.start..val_span.end]
 
-                // Semantic header validation during single pass:
-                if is_request && eq_ignore_ascii_case_str(name_bytes, "host") {
+                // Length-dispatched semantic header validation in a single pass (0 comparisons for unrelated lengths).
+                let nlen = name_bytes.len()
+                let first = ascii_lower(name_bytes[0])
+                if nlen == 4u64 && is_request && first == 'h' && eq_ignore_ascii_case_str(name_bytes, "host") {
                     if host is .Some(_) {
                         break .Error { err: ParseError.new(.DuplicateHost, pos) }
                     }
@@ -499,7 +558,7 @@ priv fn parse_headers_into(buf: [u8], start: u64, limits: Limits, is_request: bo
                         break .Error { err: ParseError.new(.InvalidHost, val_start) }
                     }
                     host = .Some(val_span)
-                } else if eq_ignore_ascii_case_str(name_bytes, "content-length") {
+                } else if nlen == 14u64 && first == 'c' && eq_ignore_ascii_case_str(name_bytes, "content-length") {
                     if has_te {
                         break .Error { err: ParseError.new(.ConflictingFraming, pos) }
                     }
@@ -510,7 +569,7 @@ priv fn parse_headers_into(buf: [u8], start: u64, limits: Limits, is_request: bo
                         .Some(n) => content_length = .Some(n)
                         .None => break .Error { err: ParseError.new(.InvalidContentLength, val_start) }
                     }
-                } else if eq_ignore_ascii_case_str(name_bytes, "transfer-encoding") {
+                } else if nlen == 17u64 && first == 't' && eq_ignore_ascii_case_str(name_bytes, "transfer-encoding") {
                     if content_length is .Some(_) {
                         break .Error { err: ParseError.new(.ConflictingFraming, pos) }
                     }
@@ -519,22 +578,30 @@ priv fn parse_headers_into(buf: [u8], start: u64, limits: Limits, is_request: bo
                         break .Error { err: ParseError.new(.UnsupportedTransferEncoding, val_start) }
                     }
                     has_te = true
-                } else if eq_ignore_ascii_case_str(name_bytes, "connection") {
+                } else if nlen == 10u64 && first == 'c' && eq_ignore_ascii_case_str(name_bytes, "connection") {
                     let (c_cl, c_ka, c_up, c_cu) = scan_connection_tokens(val_bytes)
                     if c_cl { conn_close = true }
                     if c_ka { conn_keep_alive = true }
                     if c_up { conn_upgrade = true }
                     if c_cu { has_custom_connection = true }
-                } else if eq_ignore_ascii_case_str(name_bytes, "upgrade") {
+                } else if nlen == 7u64 && first == 'u' && eq_ignore_ascii_case_str(name_bytes, "upgrade") {
                     if !val_bytes.is_empty() {
                         has_upgrade_header = true
                     }
-                } else if is_request && eq_ignore_ascii_case_str(name_bytes, "expect") {
+                } else if nlen == 6u64 && is_request && first == 'e' && eq_ignore_ascii_case_str(name_bytes, "expect") {
                     if eq_ignore_ascii_case_str(val_bytes, "100-continue") {
                         expects_continue = true
                     } else {
                         break .Error { err: ParseError.new(.UnsupportedExpectation, val_start) }
                     }
+                } else if nlen == 3u64 && is_request && first == 'v' && eq_ignore_ascii_case_str(name_bytes, "via") {
+                    has_via = true
+                } else if nlen == 5u64 && is_request && first == 'r' && eq_ignore_ascii_case_str(name_bytes, "range") {
+                    if range_span is .None {
+                        range_span = .Some(val_span)
+                    }
+                } else if !is_request && first == 'x' && nlen >= 10u64 && nlen <= 19u64 && is_reproxy_header_name(name_bytes) {
+                    has_reproxy = true
                 }
 
                 headers.push(Header { name: name_span, value: val_span })
@@ -673,6 +740,8 @@ pub fn parse_request_head_into(buf: [u8], limits: Limits, mut headers: Vec<Heade
             expects_continue: version == .Http11 && st.expects_continue,
             has_upgrade: st.conn_upgrade && st.has_upgrade_header,
             has_custom_connection: st.has_custom_connection,
+            has_via: st.has_via,
+            range_span: st.range_span,
             head_len: st.head_end,
         }
     }
@@ -790,6 +859,7 @@ pub fn parse_response_head_into(buf: [u8], req_method: Method, limits: Limits, m
             keep_alive,
             is_upgrade: status_val == 101u16,
             has_custom_connection: st.has_custom_connection,
+            has_reproxy: st.has_reproxy,
             head_len: st.head_end,
         }
     }

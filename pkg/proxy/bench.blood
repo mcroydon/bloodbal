@@ -26,6 +26,31 @@ pub fn bench_router_resolve(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+/// Benchmarks zero-allocation `Router.resolve_ref` on catch-all default route.
+pub fn bench_router_resolve_ref(mut b: std.perf.Bencher) -> u64 {
+    let toml_text = "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api\"\nbackends = [\"127.0.0.1:3001\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"api\"\n"
+    let cfg = match try Config.from_toml(toml_text) {
+        .Ok(c) => move c
+        .Err(_) => return 0u64
+    }
+    let router = match try Router.from_config(cfg) {
+        .Ok(r) => move r
+        .Err(_) => return 0u64
+    }
+    let host = std.bytes.of_str("api.example.com")
+    let target = std.bytes.of_str("/api/v1/users/42?fields=name")
+    let acc: u64 = 0u64
+    while b.step() {
+        match router.resolve_ref(host, target) {
+            .Matched { pool_idx, pq_span, .. } => {
+                acc = acc.wrapping_add(pool_idx.to_u64() + pq_span.len())
+            }
+            _ => ()
+        }
+    }
+    acc
+}
+
 /// Benchmarks Smooth Weighted Round-Robin backend selection across a 4-backend pool.
 pub fn bench_pool_pick_rr(mut b: std.perf.Bencher) -> u64 {
     let toml_text = "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api\"\nbalance = \"round_robin\"\n[[pools.backends]]\naddr = \"127.0.0.1:3001\"\nweight = 5\n[[pools.backends]]\naddr = \"127.0.0.1:3002\"\nweight = 3\n[[pools.backends]]\naddr = \"127.0.0.1:3003\"\nweight = 2\n[[pools.backends]]\naddr = \"127.0.0.1:3004\"\nweight = 1\n[[routes]]\npath_prefix = \"/\"\npool = \"api\"\n"

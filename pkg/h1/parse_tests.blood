@@ -295,3 +295,16 @@ test "hot byte helpers allocate zero heap memory" {
     let conn = bytes_of("upgrade, Keep-Alive, close")
     assert check_zero_alloc_hot_helpers(a, b, num, conn)
 }
+
+test "256-byte LUT predicates match RFC 9110 and RFC 3986 definitions for every byte 0..256" {
+    for v in 0u64..256u64 {
+        let b = v.to_u8()
+        let expect_tchar = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+            || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+        assert is_tchar(b) == expect_tchar
+
+        let expect_fval = b == '\t' || (b >= 0x20u8 && b <= 0x7Eu8) || b >= 0x80u8
+        assert is_field_value_byte(b) == expect_fval
+    }
+}

@@ -17,6 +17,23 @@ pub fn bench_parse_request_head(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+/// Benchmarks zero-allocation request head parsing into a reusable scratch `Vec<Header>`.
+pub fn bench_parse_request_head_into(mut b: std.perf.Bencher) -> u64 {
+    let raw = std.bytes.of_str(
+        "GET /api/v1/items?limit=50&offset=100 HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: bloodbal-bench/1.0\r\nAccept: application/json\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\nX-Request-Id: 9f86d081884c7d659a2feaa0c55ad015\r\nX-Custom-Header: value-1234567890\r\nCache-Control: no-cache\r\n\r\n"
+    )
+    let lim = Limits.default()
+    let hdrs: Vec<Header> = Vec.with_capacity(32u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        match parse_request_head_into(raw, lim, mut hdrs) {
+            .Complete { meta } => acc = acc.wrapping_add(meta.head_len)
+            _ => ()
+        }
+    }
+    acc
+}
+
 /// Benchmarks parsing a realistic HTTP/1.1 200 OK response head with Content-Length.
 pub fn bench_parse_response_head(mut b: std.perf.Bencher) -> u64 {
     let raw = std.bytes.of_str(

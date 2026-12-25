@@ -277,6 +277,8 @@ pub struct RequestHeadMeta {
     pub expects_continue: bool
     pub has_upgrade: bool
     pub has_custom_connection: bool
+    pub has_via: bool
+    pub range_span: Option<Span>
     pub head_len: u64
 }
 
@@ -290,6 +292,7 @@ pub struct ResponseHeadMeta {
     pub keep_alive: bool
     pub is_upgrade: bool
     pub has_custom_connection: bool
+    pub has_reproxy: bool
     pub head_len: u64
 }
 
