@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-25
+
+Security hardening patch release built and verified on **Blood `0.0.23`**.
+
+### Security
+- **RFC 7239 `Forwarded` injection defense (`pkg/h1`)**: Restricted `Host` header validation to strict RFC 3986 unreserved / IPv6-literal characters (rejecting `"`, `;`, `,`, `=`) and escaped quoted-string characters in `format_forwarded_element`.
+- **Peer trust & PROXY protocol hardening (`app`, `pkg/proxy`, `pkg/engine`)**: Non-loopback TCP listeners now report `PeerIdentity.Unknown` instead of `127.0.0.1` so remote clients never match loopback `trusted_proxies`; `PROXY UNKNOWN` / v2 `LOCAL` fails closed when CIDR ACLs are configured and clears peer/trust otherwise; Unix listener proxy trust is now explicit opt-in via `trust_unix_peers = true`.
+- **Reproxy containment (`pkg/proxy`, `pkg/engine`)**: Enforced strict `O_NONBLOCK | O_NOFOLLOW` on `X-Reproxy-File` (removed symlink-following `.Read` fallback); validated raw and parsed `X-Reproxy-URL` targets against whitespace/`#` request-line injection; fixed IPv6 bracket handling; unconditionally blocked reproxying to `bloodbal`'s own loopback `--admin` socket.
+- **TCP `--admin` CSRF, DNS rebinding, & DoS defenses (`pkg/engine`, `app`)**: Loopback TCP admin requests now require a loopback `Host` header, reject non-loopback `Origin` and cross-site `Sec-Fetch-Site`, require `X-Bloodbal-Admin` or `Content-Type: application/json` on `POST` mutations (sent automatically by `--top`), and cap concurrent admin sockets (`32`).
+- **Keep-alive `IdlePool` desync & `101 Tunnel` hardening (`pkg/h1`, `pkg/engine`)**: Refused pooling upstream sockets with unread trailing `u_rx` bytes and added a non-blocking cleanliness probe before reuse to evict EOF or unsolicited-data sockets; required an `Upgrade:` header alongside `Connection: upgrade`; rejected unsolicited upstream `101` with `502`; enforced configurable `tunnel_idle_timeout_ms` (`300s` default) on active tunnels.
+- **Disk spool budget & router path normalization (`pkg/proxy`, `pkg/engine`)**: Added engine-wide `max_total_spool_bytes` (`256 MiB` default, returning `503` when exceeded) and configurable `spool_dir`; rejected `\`, `%5c`, `%2f`, and `%252e` traversal variants; collapsed leading slashes after `strip_prefix` to prevent protocol-relative `//host/` targets.
+- **Timeouts, config validation, & TUI resilience**: Tightened keep-alive second-request Slowloris deadlines to `header_timeout_ms` on first byte, refreshed `SendFile`/`RelayRespBody` deadlines on I/O progress, validated `pool.name` identifiers, fixed `unix:` prefix stripping, and added a `1s` non-blocking poll timeout on `--top` admin reads.
+- **CI/Release supply-chain hardening**: Migrated all workflows to the SHA-pinned official `anomalyco/blood/.github/actions/setup-blood` action and SHA-pinned GitHub Actions, scoped `contents: write` strictly to the release `publish` job, and eliminated shell expression interpolation in `run:` blocks.
+
 ## [0.2.0] — 2026-12-25
 
 Built and verified on **Blood `0.0.23`**.
