@@ -14,6 +14,7 @@ namespace engine
 
 priv const TOKEN_LISTENER: u64 = 1u64
 priv const TOKEN_ADMIN_LISTENER: u64 = 2u64
+priv const TOKEN_HANDOFF: u64 = 3u64
 priv const TOKEN_UPSTREAM_FD_BASE: u64 = 2_000_000u64
 priv const INTEREST_NONE: u8 = 0u8
 priv const INTEREST_R: u8 = 1u8
@@ -2365,6 +2366,86 @@ priv fn on_slot_event(
     }
 }
 
+/// Admits one newly accepted client socket FD, enforcing `max_connections` & CIDR ACLs.
+priv fn admit_client_fd(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    raw_fd: i32,
+    is_unix: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, proxy.PeerInfo } {
+    if raw_fd < 0i32 {
+        return
+    }
+    if eng.active_conns >= eng.config.limits.max_connections {
+        close_raw_net(raw_fd)
+        eng.stats.connections_denied = eng.stats.connections_denied + 1u64
+        return
+    }
+
+    let peer = if is_unix {
+        let f = std.os.from_raw(raw_fd)
+        let p: proxy.PeerIdentity = try {
+            let up = std.sys.Unix.peer(f)?
+            .Unix { uid: up.uid(), gid: up.gid(), pid: up.pid() }
+        } catch {
+            std.sys.IoError { .. } => .Unknown
+        }
+        let _ = std.os.into_raw(move f)
+        p
+    } else {
+        proxy.PeerInfo.peer_identity(raw_fd)
+    }
+
+    // Enforce CIDR allow/deny ACLs on TCP peer IP (Unix peers only trusted on explicit opt-in).
+    let trusted = match peer.ip() {
+        .Some(ip) => {
+            if !eng.peer_policy.is_allowed(ip) {
+                close_raw_net(raw_fd)
+                eng.stats.connections_denied = eng.stats.connections_denied + 1u64
+                return
+            }
+            eng.peer_policy.is_trusted_proxy(ip)
+        }
+        .None => is_unix && eng.config.trust_unix_peers
+    }
+
+    let s = alloc_slot(mut eng)
+    eng.slots[s].is_admin = false
+    eng.slots[s].client_fd = raw_fd
+    eng.slots[s].upstream_fd = -1i32
+    eng.slots[s].c_interest = INTEREST_NONE
+    eng.slots[s].u_interest = INTEREST_NONE
+    eng.slots[s].has_file = false
+    eng.slots[s].peer = peer
+    eng.slots[s].peer_ip_str = peer.ip_text()
+    eng.slots[s].trusted_peer = trusted
+    eng.slots[s].c_rx.clear()
+    eng.slots[s].c_tx.clear()
+    eng.slots[s].u_rx.clear()
+    eng.slots[s].u_tx.clear()
+    eng.slots[s].u_tx_ready = false
+    eng.slots[s].u_tx_sent = 0u64
+    eng.slots[s].req_body.clear()
+    eng.slots[s].reproxy_hops = 0u32
+    eng.slots[s].is_reproxy_url = false
+    eng.slots[s].attempt = 0u32
+    eng.slots[s].phase = if eng.config.proxy_protocol && trusted { .ProxyProto } else { .ReadReqHead }
+    eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
+    eng.active_conns = eng.active_conns + 1u32
+    eng.stats.connections_accepted = eng.stats.connections_accepted + 1u64
+
+    let reg = sync_fd_interest(mut poll, raw_fd, client_token(s), INTEREST_NONE, INTEREST_R)
+    if reg != INTEREST_R {
+        close_raw_net(raw_fd)
+        eng.slots[s].client_fd = -1i32
+        eng.slots[s].phase = .Free
+        eng.active_conns = eng.active_conns - 1u32
+    } else {
+        eng.slots[s].c_interest = INTEREST_R
+    }
+}
+
 /// Accepts all pending connections from `listener` until `EAGAIN`, enforcing `max_connections` & CIDR ACLs.
 priv fn accept_all(
     mut eng: Engine,
@@ -2382,75 +2463,8 @@ priv fn accept_all(
         }
         let _ = std.os.into_raw(move l)
         let .Some(client_fd) = move accepted else { break }
-
-        if eng.active_conns >= eng.config.limits.max_connections {
-            std.sys.Net.close_quiet(move client_fd)
-            eng.stats.connections_denied = eng.stats.connections_denied + 1u64
-            continue
-        }
-
         let raw_fd = std.os.into_raw(move client_fd)
-        let peer = if is_unix {
-            let f = std.os.from_raw(raw_fd)
-            let p: proxy.PeerIdentity = try {
-                let up = std.sys.Unix.peer(f)?
-                .Unix { uid: up.uid(), gid: up.gid(), pid: up.pid() }
-            } catch {
-                std.sys.IoError { .. } => .Unknown
-            }
-            let _ = std.os.into_raw(move f)
-            p
-        } else {
-            proxy.PeerInfo.peer_identity(raw_fd)
-        }
-
-        // Enforce CIDR allow/deny ACLs on TCP peer IP (Unix peers only trusted on explicit opt-in).
-        let trusted = match peer.ip() {
-            .Some(ip) => {
-                if !eng.peer_policy.is_allowed(ip) {
-                    close_raw_net(raw_fd)
-                    eng.stats.connections_denied = eng.stats.connections_denied + 1u64
-                    continue
-                }
-                eng.peer_policy.is_trusted_proxy(ip)
-            }
-            .None => is_unix && eng.config.trust_unix_peers
-        }
-
-        let s = alloc_slot(mut eng)
-        eng.slots[s].is_admin = false
-        eng.slots[s].client_fd = raw_fd
-        eng.slots[s].upstream_fd = -1i32
-        eng.slots[s].c_interest = INTEREST_NONE
-        eng.slots[s].u_interest = INTEREST_NONE
-        eng.slots[s].has_file = false
-        eng.slots[s].peer = peer
-        eng.slots[s].peer_ip_str = peer.ip_text()
-        eng.slots[s].trusted_peer = trusted
-        eng.slots[s].c_rx.clear()
-        eng.slots[s].c_tx.clear()
-        eng.slots[s].u_rx.clear()
-        eng.slots[s].u_tx.clear()
-        eng.slots[s].u_tx_ready = false
-        eng.slots[s].u_tx_sent = 0u64
-        eng.slots[s].req_body.clear()
-        eng.slots[s].reproxy_hops = 0u32
-        eng.slots[s].is_reproxy_url = false
-        eng.slots[s].attempt = 0u32
-        eng.slots[s].phase = if eng.config.proxy_protocol && trusted { .ProxyProto } else { .ReadReqHead }
-        eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
-        eng.active_conns = eng.active_conns + 1u32
-        eng.stats.connections_accepted = eng.stats.connections_accepted + 1u64
-
-        let reg = sync_fd_interest(mut poll, raw_fd, client_token(s), INTEREST_NONE, INTEREST_R)
-        if reg != INTEREST_R {
-            close_raw_net(raw_fd)
-            eng.slots[s].client_fd = -1i32
-            eng.slots[s].phase = .Free
-            eng.active_conns = eng.active_conns - 1u32
-        } else {
-            eng.slots[s].c_interest = INTEREST_R
-        }
+        admit_client_fd(mut eng, mut poll, raw_fd, is_unix, now)
         continue
     }
 }
@@ -2536,64 +2550,61 @@ priv fn sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, now: u64) need
     let _ = eng.idle_pool.evict_expired(mut poll, now, eng.config.limits.idle_timeout_ms)
 }
 
-/// Runs the single-poller HTTP/1.1 reverse proxy on `listener` (and optional `admin_listener`),
-/// polling `on_tick()` each slice for live config reloads or graceful drain shutdown, calling
-/// `on_admin_reload()` when `POST /reload` is received, and emitting access log lines via `on_log`.
-pub fn Engine.serve_full(
+/// Core single-poller reactor loop supporting either a direct listener FD (`raw_listener >= 0`)
+/// or an acceptor-dispatched worker handoff channel (`raw_handoff_wake >= 0`).
+priv fn serve_event_loop(
     mut eng: Engine,
-    move listener: std.os.Fd,
+    raw_listener: i32,
     is_unix: bool,
-    move admin_listener: Option<std.os.Fd>,
+    raw_admin: i32,
+    raw_handoff_wake: i32,
     drain_ms: u64,
+    drain_handoff: (mut Vec<i32>) -> (),
     on_tick: () -> LoopAction,
     on_admin_reload: () -> (),
     on_log: (str) -> (),
 ) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
-    let nb = try std.sys.Net.set_nonblocking(listener, true)
-    let raw_listener = std.os.into_raw(move listener)
-    let raw_admin: i32 = match move admin_listener {
-        .Some(af) => {
-            let anb = try std.sys.Net.set_nonblocking(af, true)
-            let afd = std.os.into_raw(move af)
-            if anb is .Err(e) {
-                close_raw_net(afd)
-                close_raw_net(raw_listener)
-                fail e
-            }
-            afd
-        }
-        .None => -1i32
-    }
-    if nb is .Err(e) {
-        close_raw_net(raw_admin)
-        close_raw_net(raw_listener)
-        fail e
-    }
     let poll = try {
         std.sys.Poll.open()?
     } catch {
         err => {
+            close_raw_net(raw_handoff_wake)
             close_raw_net(raw_admin)
             close_raw_net(raw_listener)
             fail err
         }
     }
-    if !poll_watch(mut poll, raw_listener, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable)) {
-        std.sys.Poll.close(mut poll) ?? ()
-        close_raw_net(raw_admin)
-        close_raw_net(raw_listener)
-        fail std.sys.io(.Invalid, "listener")
+    if raw_listener >= 0i32 {
+        if !poll_watch(mut poll, raw_listener, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable)) {
+            std.sys.Poll.close(mut poll) ?? ()
+            close_raw_net(raw_handoff_wake)
+            close_raw_net(raw_admin)
+            close_raw_net(raw_listener)
+            fail std.sys.io(.Invalid, "listener")
+        }
     }
     if raw_admin >= 0i32 {
         if !poll_watch(mut poll, raw_admin, std.sys.Token { raw: TOKEN_ADMIN_LISTENER }, std.sys.Interest.of(.Readable)) {
             std.sys.Poll.close(mut poll) ?? ()
+            close_raw_net(raw_handoff_wake)
             close_raw_net(raw_admin)
             close_raw_net(raw_listener)
             fail std.sys.io(.Invalid, "admin_listener")
         }
     }
+    if raw_handoff_wake >= 0i32 {
+        if !poll_watch(mut poll, raw_handoff_wake, std.sys.Token { raw: TOKEN_HANDOFF }, std.sys.Interest.of(.Readable)) {
+            std.sys.Poll.close(mut poll) ?? ()
+            close_raw_net(raw_handoff_wake)
+            close_raw_net(raw_admin)
+            close_raw_net(raw_listener)
+            fail std.sys.io(.Invalid, "handoff_wake")
+        }
+    }
 
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let handoff_fds: Vec<i32> = Vec.with_capacity(64u64)
+    let wake_drain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
     let draining = false
     let drain_deadline: u64 = 0u64
     let init_ns = std.sys.Clock.now()
@@ -2616,6 +2627,7 @@ pub fn Engine.serve_full(
                     drain_deadline = now + drain_ms
                     poll_drop(mut poll, raw_listener)
                     poll_drop(mut poll, raw_admin)
+                    poll_drop(mut poll, raw_handoff_wake)
                 }
                 .Reload { config: next_cfg } => {
                     let res = try eng.reload_config(move next_cfg)
@@ -2653,16 +2665,31 @@ pub fn Engine.serve_full(
                     }
                 }
             }
-            // Pass 2: dispatch listeners, active upstream sockets, health probes, and client sockets.
+            // Pass 2: dispatch listeners, handoff inbox, active upstream sockets, health probes, and client sockets.
             for i in 0u64..ready.len() {
                 let ev = ready[i]
                 if ev.token.raw == TOKEN_LISTENER {
-                    if !draining {
+                    if !draining && raw_listener >= 0i32 {
                         accept_all(mut eng, mut poll, raw_listener, is_unix, tick_now)
                     }
                 } else if ev.token.raw == TOKEN_ADMIN_LISTENER {
                     if !draining && raw_admin >= 0i32 {
                         accept_admin(mut eng, mut poll, raw_admin, tick_now)
+                    }
+                } else if ev.token.raw == TOKEN_HANDOFF {
+                    if raw_handoff_wake >= 0i32 {
+                        wake_drain.clear()
+                        let _ = recv_some(raw_handoff_wake, mut wake_drain, 64u64)
+                        handoff_fds.clear()
+                        drain_handoff(mut handoff_fds)
+                        for hi in 0u64..handoff_fds.len() {
+                            let hfd = handoff_fds[hi]
+                            if !draining {
+                                admit_client_fd(mut eng, mut poll, hfd, is_unix, tick_now)
+                            } else {
+                                close_raw_net(hfd)
+                            }
+                        }
                     }
                 } else if ev.token.raw >= TOKEN_UPSTREAM_FD_BASE {
                     let ufd = (ev.token.raw - TOKEN_UPSTREAM_FD_BASE).to_i32()
@@ -2727,6 +2754,15 @@ pub fn Engine.serve_full(
         }
     }
 
+    // Drain and close any client FDs left queued in the handoff channel on shutdown.
+    if raw_handoff_wake >= 0i32 {
+        handoff_fds.clear()
+        drain_handoff(mut handoff_fds)
+        for hi in 0u64..handoff_fds.len() {
+            close_raw_net(handoff_fds[hi])
+        }
+    }
+
     // Clean shutdown of all remaining slots, health probes, idle upstream pool, poller, and listeners.
     let end_now = now_ms()
     close_all_health_probes(mut eng, mut poll)
@@ -2735,6 +2771,7 @@ pub fn Engine.serve_full(
     }
     eng.idle_pool.close_all()
     std.sys.Poll.close(mut poll) ?? ()
+    close_raw_net(raw_handoff_wake)
     close_raw_net(raw_admin)
     close_raw_net(raw_listener)
 
@@ -2755,6 +2792,112 @@ pub fn Engine.serve_full(
         reloads_failed: eng.stats.reloads_failed,
         req_bodies_spooled: eng.stats.req_bodies_spooled,
     }
+}
+
+/// Runs the single-poller HTTP/1.1 reverse proxy on `listener` (and optional `admin_listener`),
+/// polling `on_tick()` each slice for live config reloads or graceful drain shutdown, calling
+/// `on_admin_reload()` when `POST /reload` is received, and emitting access log lines via `on_log`.
+pub fn Engine.serve_full(
+    mut eng: Engine,
+    move listener: std.os.Fd,
+    is_unix: bool,
+    move admin_listener: Option<std.os.Fd>,
+    drain_ms: u64,
+    on_tick: () -> LoopAction,
+    on_admin_reload: () -> (),
+    on_log: (str) -> (),
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    let raw_listener = std.os.into_raw(move listener)
+    let raw_admin: i32 = match move admin_listener {
+        .Some(af) => {
+            let anb = try std.sys.Net.set_nonblocking(af, true)
+            let afd = std.os.into_raw(move af)
+            if anb is .Err(e) {
+                close_raw_net(afd)
+                close_raw_net(raw_listener)
+                fail e
+            }
+            afd
+        }
+        .None => -1i32
+    }
+    if nb is .Err(e) {
+        close_raw_net(raw_admin)
+        close_raw_net(raw_listener)
+        fail e
+    }
+    serve_event_loop(
+        mut eng,
+        raw_listener,
+        is_unix,
+        raw_admin,
+        -1i32,
+        drain_ms,
+        { mut _out => () },
+        on_tick,
+        on_admin_reload,
+        on_log,
+    )?
+}
+
+/// Runs a multi-worker reactor receiving accepted client FDs via `drain_handoff` woken by `handoff_wake`.
+///
+/// Works identically across macOS, Linux, and BSD for both TCP and Unix domain listeners without
+/// relying on kernel `SO_REUSEPORT` accept balancing.
+pub fn Engine.serve_worker_with_log(
+    mut eng: Engine,
+    is_unix: bool,
+    move handoff_wake: std.os.Fd,
+    drain_ms: u64,
+    drain_handoff: (mut Vec<i32>) -> (),
+    on_tick: () -> LoopAction,
+    on_admin_reload: () -> (),
+    on_log: (str) -> (),
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+    let wnb = try std.sys.Net.set_nonblocking(handoff_wake, true)
+    let raw_wake = std.os.into_raw(move handoff_wake)
+    if wnb is .Err(e) {
+        close_raw_net(raw_wake)
+        fail e
+    }
+    let admin_res: Result<Option<std.os.Fd>, std.sys.IoError> = match eng.config.admin {
+        .Some(.Tcp { addr }) => try { .Some(std.sys.Net.listen(addr, std.sys.ListenOptions {})?) }
+        .Some(.Unix { path, mode }) => try { .Some(std.sys.Unix.listen_with_mode(path, 64i32, mode)?) }
+        .None => .Ok(.None)
+    }
+    let admin_fd = match move admin_res {
+        .Ok(opt) => move opt
+        .Err(e) => {
+            close_raw_net(raw_wake)
+            fail e
+        }
+    }
+    let raw_admin: i32 = match move admin_fd {
+        .Some(af) => {
+            let anb = try std.sys.Net.set_nonblocking(af, true)
+            let afd = std.os.into_raw(move af)
+            if anb is .Err(e) {
+                close_raw_net(afd)
+                close_raw_net(raw_wake)
+                fail e
+            }
+            afd
+        }
+        .None => -1i32
+    }
+    serve_event_loop(
+        mut eng,
+        -1i32,
+        is_unix,
+        raw_admin,
+        raw_wake,
+        drain_ms,
+        drain_handoff,
+        on_tick,
+        on_admin_reload,
+        on_log,
+    )?
 }
 
 /// Runs the single-poller HTTP/1.1 reverse proxy on `listener` (and optional `admin_listener`)
@@ -2811,10 +2954,10 @@ pub fn Engine.serve_controlled_with_log(
         .Some(.Unix { path, mode }) => .Some(std.sys.Unix.listen_with_mode(path, 64i32, mode)?)
         .None => .None
     }
-    let listen_opts = std.sys.ListenOptions { reuse_addr: true, reuse_port, backlog: 128i32 }
+    let listen_opts = std.sys.ListenOptions { reuse_addr: true, reuse_port, backlog: 1024i32 }
     let listen_res = match eng.config.listen {
         .Tcp { addr } => try std.sys.Net.listen(addr, listen_opts)
-        .Unix { path, mode } => try std.sys.Unix.listen_with_mode(path, 128i32, mode)
+        .Unix { path, mode } => try std.sys.Unix.listen_with_mode(path, 1024i32, mode)
     }
     let is_unix = match eng.config.listen {
         .Unix { path: _, mode: _ } => true

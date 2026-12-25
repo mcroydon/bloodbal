@@ -958,6 +958,105 @@ test "end-to-end multi-worker SO_REUSEPORT serves concurrent requests across 2 r
     }
 }
 
+priv fn run_handoff_worker(
+    toml_cfg: str,
+    raw_wake_r: i32,
+    inbox: std.sync.Channel<i32>,
+    stop: std.sync.Atomic<bool>,
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+    let eng = try {
+        let cfg = proxy.Config.from_toml(toml_cfg)?
+        Engine.new(move cfg)?
+    } catch {
+        proxy.ConfigError { message } => {
+            close_raw_net(raw_wake_r)
+            fail std.sys.io(.Invalid, message)
+        }
+    }
+    let wake_r = std.os.from_raw(raw_wake_r)
+    eng.serve_worker_with_log(false, move wake_r, 500u64, { mut out =>
+        let _ = std.sync.Channel.drain(inbox, mut out)
+    }, { =>
+        if stop.load(.Acquire) { LoopAction.DrainAndStop } else { LoopAction.Continue }
+    }, { => () }) { _ => () }?
+}
+
+test "end-to-end multi-worker round-robin handoff balances evenly across 2 reactor threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
+        let stop = std.sync.Atomic.new(false)
+        let (r0, w0) = std.sys.Unix.pair_nonblocking()?
+        let raw_r0 = std.os.into_raw(move r0)
+        let raw_w0 = std.os.into_raw(move w0)
+        let (r1, w1) = std.sys.Unix.pair_nonblocking()?
+        let raw_r1 = std.os.into_raw(move r1)
+        let raw_w1 = std.os.into_raw(move w1)
+        let ch0 = std.sync.Channel.unbounded<i32>()
+        let ch1 = std.sync.Channel.unbounded<i32>()
+        let wake_b = std.bytes.Bytes.with_capacity(1u64)
+        wake_b.push_byte(1u8)
+
+        let (ok_count, st0, st1) = scope {
+            let t_up = fork { run_tagged_backend(up_raw, "rr-ok", 8u64) }
+            let t_w0 = fork { run_handoff_worker(toml_cfg, raw_r0, ch0, stop)? }
+            let t_w1 = fork { run_handoff_worker(toml_cfg, raw_r1, ch1, stop)? }
+            let t_acc = fork {
+                let lis = std.os.from_raw(proxy_raw)
+                defer { std.sys.Net.close_quiet(move lis) }
+                for i in 0u64..8u64 {
+                    let acc = try std.sys.Net.accept(lis)
+                    let .Ok(cfd) = move acc else { break }
+                    let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                    let raw_c = std.os.into_raw(move cfd)
+                    if (i % 2u64) == 0u64 {
+                        let _ = std.sync.Channel.send(ch0, raw_c)
+                        let wf = std.os.from_raw(raw_w0)
+                        let _ = try std.sys.Net.send_from(wf, wake_b, 0u64)
+                        let _ = std.os.into_raw(move wf)
+                    } else {
+                        let _ = std.sync.Channel.send(ch1, raw_c)
+                        let wf = std.os.from_raw(raw_w1)
+                        let _ = try std.sys.Net.send_from(wf, wake_b, 0u64)
+                        let _ = std.os.into_raw(move wf)
+                    }
+                }
+            }
+
+            let passed: u64 = 0u64
+            for _ in 0u64..8u64 {
+                let r = roundtrip_close(proxy_port, "GET /rr HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                if r.ends_with("\r\n\r\nrr-ok") {
+                    passed = passed + 1u64
+                }
+            }
+
+            let _ = std.tasks.Task.join_ok(move t_acc)
+            stop.store(true, .Release)
+            let wf0 = std.os.from_raw(raw_w0)
+            let _ = try std.sys.Net.send_from(wf0, wake_b, 0u64)
+            std.sys.Net.close_quiet(move wf0)
+            let wf1 = std.os.from_raw(raw_w1)
+            let _ = try std.sys.Net.send_from(wf1, wake_b, 0u64)
+            std.sys.Net.close_quiet(move wf1)
+
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let s0 = std.tasks.Task.join(move t_w0)
+            let s1 = std.tasks.Task.join(move t_w1)
+            (passed, move s0, move s1)
+        }
+        std.sync.Channel.release(move ch0)
+        std.sync.Channel.release(move ch1)
+
+        assert ok_count == 8u64
+        let a = st0?
+        let b = st1?
+        assert a.requests_completed == 4u64
+        assert b.requests_completed == 4u64
+    }
+}
+
 priv fn run_xff_echo_backend(raw_listener: i32) needs { std.sys.Net } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }

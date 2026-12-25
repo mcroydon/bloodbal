@@ -16,7 +16,7 @@ pub struct Args {
     allow_non_loopback: bool,
     @cli.Command(help: "Graceful shutdown drain timeout in milliseconds", default: "5000")
     drain_ms: u64,
-    @cli.Command(short: "w", help: "Number of reactor worker threads (uses SO_REUSEPORT when > 1)", default: "1")
+    @cli.Command(short: "w", help: "Number of reactor worker threads (round-robin acceptor dispatch when > 1)", default: "1")
     workers: u32,
     @cli.Command(help: "Access log format: none, json, or combined", default: "")
     access_log: str,
@@ -81,9 +81,33 @@ pub fn default_tcp_peer(listen: proxy.ListenAddr) -> proxy.PeerIdentity {
     }
 }
 
-/// Runs one worker reactor in multi-worker (`SO_REUSEPORT`) mode.
+/// Non-blocking 1-byte wakeup poke to a worker's socketpair write end.
+priv fn poke_wake(raw_fd: i32, wake_byte: std.bytes.Bytes) needs { std.sys.Net } {
+    if raw_fd < 0i32 {
+        return
+    }
+    let f = std.os.from_raw(raw_fd)
+    try {
+        let _ = std.sys.Net.send_from(f, wake_byte, 0u64)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+/// Closes a raw socket FD quietly.
+priv fn close_raw_sock(raw_fd: i32) needs { std.sys.Net } {
+    if raw_fd >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+    }
+}
+
+/// Runs one worker reactor in multi-worker round-robin handoff mode.
 priv fn run_worker(
     worker_id: u32,
+    is_unix: bool,
+    raw_wake_r: i32,
+    inbox: std.sync.Channel<i32>,
     config_path: str,
     listen_str: str,
     upstream_str: str,
@@ -113,14 +137,26 @@ priv fn run_worker(
         }
         engine.Engine.new(move cfg)?
     } catch {
-        proxy.ConfigError { message } => fail std.sys.io(.Invalid, message)
-        std.Malformed { .. } => fail std.sys.io(.Invalid, "invalid UTF-8 config")
-        _ => ?
+        proxy.ConfigError { message } => {
+            close_raw_sock(raw_wake_r)
+            fail std.sys.io(.Invalid, message)
+        }
+        std.Malformed { .. } => {
+            close_raw_sock(raw_wake_r)
+            fail std.sys.io(.Invalid, "invalid UTF-8 config")
+        }
+        err => {
+            close_raw_sock(raw_wake_r)
+            fail err
+        }
     }
     let seen_gen = reload_gen.load(.Acquire)
     let default_peer = default_tcp_peer(eng.config.listen)
+    let wake_r = std.os.from_raw(raw_wake_r)
     provide { proxy.PeerInfo.Fixed(default_peer) } {
-        eng.serve_controlled_with_log(drain_ms, true, { =>
+        eng.serve_worker_with_log(is_unix, move wake_r, drain_ms, { mut out =>
+            let _ = std.sync.Channel.drain(inbox, mut out)
+        }, { =>
             if stop_flag.load(.Acquire) {
                 return engine.LoopAction.DrainAndStop
             }
@@ -184,13 +220,12 @@ pub fn main() -> u8 needs {
             fail proxy.ConfigError.new("--workers must be between 1 and 128")
         }
         let cfg = load_config(parsed)?
-        if parsed.workers > 1u32 {
-            if cfg.listen is .Unix { .. } {
-                fail proxy.ConfigError.new("--workers > 1 requires a TCP listener (SO_REUSEPORT)")
-            }
-        }
         let summary = format_summary(cfg)
         let eng = engine.Engine.new(move cfg)?
+        let is_unix = match eng.config.listen {
+            .Unix { path: _, mode: _ } => true
+            .Tcp { addr: _ } => false
+        }
         if parsed.check_config {
             std.sys.Stdio.write_out("ok: $summary\n")?
             return 0
@@ -200,10 +235,61 @@ pub fn main() -> u8 needs {
         defer { std.sys.Signals.close(move signals) ?? () }
 
         if parsed.workers > 1u32 {
-            std.sys.Stdio.eprintln("$summary workers=${parsed.workers} (SO_REUSEPORT)")
+            let listener = match eng.config.listen {
+                .Tcp { addr } => std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024i32 })?
+                .Unix { path, mode } => std.sys.Unix.listen_with_mode(path, 1024i32, mode)?
+            }
+            let nb = try std.sys.Net.set_nonblocking(listener, true)
+            let raw_listener = std.os.into_raw(move listener)
+            if nb is .Err(e) {
+                close_raw_sock(raw_listener)
+                fail e
+            }
+            let acc_poll = try {
+                std.sys.Poll.open()?
+            } catch {
+                err => {
+                    close_raw_sock(raw_listener)
+                    fail err
+                }
+            }
+            let reg_res = try std.sys.Poll.register(mut acc_poll, raw_listener, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+            if reg_res is .Err(e) {
+                std.sys.Poll.close(mut acc_poll) ?? ()
+                close_raw_sock(raw_listener)
+                fail e
+            }
+
+            let n_workers = parsed.workers
+            let channels: Vec<std.sync.Channel<i32>> = Vec.with_capacity(n_workers.to_u64())
+            let wake_rs: Vec<i32> = Vec.with_capacity(n_workers.to_u64())
+            let wake_ws: Vec<i32> = Vec.with_capacity(n_workers.to_u64())
+            for _wi in 0u32..n_workers {
+                channels.push(std.sync.Channel.unbounded<i32>())
+                let pair_res = try std.sys.Unix.pair_nonblocking()
+                match move pair_res {
+                    .Ok((wr, ww)) => {
+                        wake_rs.push(std.os.into_raw(move wr))
+                        wake_ws.push(std.os.into_raw(move ww))
+                    }
+                    .Err(e) => {
+                        for ch in move channels {
+                            std.sync.Channel.release(move ch)
+                        }
+                        for ci in 0u64..wake_rs.len() {
+                            close_raw_sock(wake_rs[ci])
+                            close_raw_sock(wake_ws[ci])
+                        }
+                        std.sys.Poll.close(mut acc_poll) ?? ()
+                        close_raw_sock(raw_listener)
+                        fail e
+                    }
+                }
+            }
+
+            std.sys.Stdio.eprintln("$summary workers=${parsed.workers} (round-robin acceptor)")
             let stop_flag = std.sync.Atomic.new(false)
             let reload_gen = std.sync.Atomic.new(0u64)
-            let n_workers = parsed.workers
             let cfg_p = parsed.config.clone()
             let lis_p = parsed.listen.clone()
             let up_p = parsed.upstream.clone()
@@ -211,22 +297,35 @@ pub fn main() -> u8 needs {
             let log_p = parsed.access_log.clone()
             let allow_nl = parsed.allow_non_loopback
             let drain_ms = parsed.drain_ms
+            let wake_byte = std.bytes.Bytes.with_capacity(1u64)
+            wake_byte.push_byte(1u8)
+            let acc_ready: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+            let woken: Vec<bool> = Vec.with_capacity(n_workers.to_u64())
+            for _wi in 0u32..n_workers {
+                woken.push(false)
+            }
 
             let total_stats = provide { std.tasks.PoolTasks } {
                 scope {
                     let tasks: Vec<std.tasks.Task<engine.Stats, std.sys.IoError>> = []
                     for wi in 0u32..n_workers {
+                        let wr_raw = wake_rs[wi.to_u64()]
                         let t = fork {
-                            run_worker(wi, cfg_p, lis_p, up_p, adm_p, log_p, allow_nl, drain_ms, stop_flag, reload_gen)?
+                            run_worker(wi, is_unix, wr_raw, channels[wi.to_u64()], cfg_p, lis_p, up_p, adm_p, log_p, allow_nl, drain_ms, stop_flag, reload_gen)?
                         }
                         tasks.push(move t)
                     }
 
+                    let rr: u64 = 0u64
+                    let nw_u64 = n_workers.to_u64()
                     loop {
-                        let sig = std.sys.Signals.wait(signals, .Some(50_000_000u64)) ?? .None
+                        let sig = std.sys.Signals.try_recv(signals) ?? .None
                         match sig {
                             .Some(.Int) | .Some(.Term) => {
                                 stop_flag.store(true, .Release)
+                                for wi in 0u64..nw_u64 {
+                                    poke_wake(wake_ws[wi], wake_byte)
+                                }
                                 break
                             }
                             .Some(.Hup) => {
@@ -235,11 +334,47 @@ pub fn main() -> u8 needs {
                                 } else {
                                     std.sys.Stdio.eprintln("bloodbal: SIGHUP reloading $n_workers workers")
                                     let _ = reload_gen.fetch_add(1u64, .AcqRel)
+                                    for wi in 0u64..nw_u64 {
+                                        poke_wake(wake_ws[wi], wake_byte)
+                                    }
                                 }
                             }
                             _ => ()
                         }
+                        let wres = try std.sys.Poll.wait(mut acc_poll, mut acc_ready, .Some(25_000_000u64))
+                        if wres.is_ok() && !acc_ready.is_empty() {
+                            for wi in 0u64..nw_u64 {
+                                woken[wi] = false
+                            }
+                            loop {
+                                let l = std.os.from_raw(raw_listener)
+                                let accepted: Option<std.os.Fd> = try {
+                                    .Some(std.sys.Net.accept_nonblocking(l)?)
+                                } catch {
+                                    std.sys.IoError { .. } => .None
+                                }
+                                let _ = std.os.into_raw(move l)
+                                let .Some(client_fd) = move accepted else { break }
+                                let raw_client = std.os.into_raw(move client_fd)
+                                let target = rr % nw_u64
+                                rr = rr + 1u64
+                                if std.sync.Channel.send(channels[target], raw_client).is_err() {
+                                    close_raw_sock(raw_client)
+                                } else {
+                                    woken[target] = true
+                                }
+                            }
+                            for wi in 0u64..nw_u64 {
+                                if woken[wi] {
+                                    poke_wake(wake_ws[wi], wake_byte)
+                                }
+                            }
+                        }
                     }
+
+                    std.sys.Poll.deregister(mut acc_poll, raw_listener) ?? ()
+                    std.sys.Poll.close(mut acc_poll) ?? ()
+                    close_raw_sock(raw_listener)
 
                     let agg = engine.Stats {}
                     for t in move tasks {
@@ -259,8 +394,19 @@ pub fn main() -> u8 needs {
                             agg.req_bodies_spooled = agg.req_bodies_spooled + ws.req_bodies_spooled
                         }
                     }
+                    for wi in 0u64..nw_u64 {
+                        close_raw_sock(wake_ws[wi])
+                    }
                     agg
                 }
+            }
+            for ch in move channels {
+                let leftovers: Vec<i32> = []
+                let _ = std.sync.Channel.drain(ch, mut leftovers)
+                for fd in move leftovers {
+                    close_raw_sock(fd)
+                }
+                std.sync.Channel.release(move ch)
             }
             std.sys.Stdio.eprintln(
                 "bloodbal: stopped ($n_workers workers, accepted=${total_stats.connections_accepted} ok=${total_stats.requests_completed} err=${total_stats.requests_failed} reproxy_files=${total_stats.reproxy_files_served} spooled=${total_stats.req_bodies_spooled})"
