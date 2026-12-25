@@ -229,24 +229,44 @@ pub fn has_via_pseudonym(headers: Vec<Header>, wire: [u8], pseudonym: str) -> bo
     false
 }
 
-/// Formats an RFC 7239 `Forwarded` element (`for=...;proto=...;host=...`), quoting IPv6 literals.
+/// Escapes an RFC 9110 `quoted-string` value for RFC 7239 `Forwarded` parameters,
+/// neutralizing `"` / `\` breakout and stripping control characters.
+priv fn sanitize_forwarded_quoted(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' {
+            b.push_byte('\\')
+            b.push_byte(c)
+        } else if c >= 0x20u8 && c <= 0x7Eu8 {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Formats an RFC 7239 `Forwarded` element (`for=...;proto=...;host=...`), quoting IPv6 literals
+/// and escaping `host` against quoted-string breakout.
 pub fn format_forwarded_element(peer_ip: str, proto: str, host: str) -> str {
     let out = ""
     if !peer_ip.is_empty() {
-        let is_v6 = peer_ip.contains(":")
+        let safe_ip = sanitize_forwarded_quoted(peer_ip)
+        let is_v6 = safe_ip.contains(":")
         if is_v6 {
-            out.push("for=\"[$peer_ip]\"")
+            out.push("for=\"[$safe_ip]\"")
         } else {
-            out.push("for=$peer_ip")
+            out.push("for=$safe_ip")
         }
     }
     if !proto.is_empty() {
+        let safe_proto = sanitize_forwarded_quoted(proto)
         if !out.is_empty() { out.push(";") }
-        out.push("proto=$proto")
+        out.push("proto=$safe_proto")
     }
     if !host.is_empty() {
+        let safe_host = sanitize_forwarded_quoted(host)
         if !out.is_empty() { out.push(";") }
-        out.push("host=\"$host\"")
+        out.push("host=\"$safe_host\"")
     }
     out
 }

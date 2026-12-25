@@ -270,25 +270,39 @@ priv fn extract_absolute_authority(target: [u8]) -> Span {
     Span.new(7u64, end)
 }
 
+/// RFC 3986 unreserved hostname byte (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+priv fn is_host_reg_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '-'
+        || c == '.'
+        || c == '_'
+        || c == '~'
+}
+
+/// Permitted byte inside a bracketed IPv6 literal (`HEXDIG / ":" / "."`).
+priv fn is_ipv6_literal_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9')
+        || (c >= 'a' && c <= 'f')
+        || (c >= 'A' && c <= 'F')
+        || c == ':'
+        || c == '.'
+}
+
 /// Validates an HTTP `Host` header value (`uri-host [ ":" port ]`, RFC 9110 §7.2).
-/// Rejects empty values, whitespace, path slashes, `@` userinfo, control bytes, or invalid ports.
+/// Rejects empty values, whitespace, quotes, semicolons, delimiters, userinfo, control bytes, or invalid ports.
 pub fn is_valid_host_value(b: [u8]) -> bool {
     let n = b.len()
     if n == 0 {
         return false
-    }
-    // Reject obvious injection characters everywhere.
-    for i in 0u64..n {
-        let c = b[i]
-        if !is_vchar(c) || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
-            return false
-        }
     }
     // IPv6 literal: `[...]` optionally followed by `:port`
     if b[0] == '[' {
         let close = loop (i: u64 = 1) {
             if i >= n { break n }
             if b[i] == ']' { break i }
+            if !is_ipv6_literal_byte(b[i]) { return false }
             continue(i + 1)
         }
         if close >= n || close <= 1 {
@@ -306,6 +320,7 @@ pub fn is_valid_host_value(b: [u8]) -> bool {
     let colon = loop (i: u64 = 0) {
         if i >= n { break n }
         if b[i] == ':' { break i }
+        if !is_host_reg_byte(b[i]) { return false }
         continue(i + 1)
     }
     if colon == 0 {

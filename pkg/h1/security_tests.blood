@@ -109,6 +109,14 @@ test "Host and version strictness (RFC 9112 §2.3, §3.2)" {
     expect_req_error("GET / HTTP/1.1\r\nHost: user@evil.com\r\n\r\n", .InvalidHost)
     expect_req_error("GET / HTTP/1.1\r\nHost: evil.com/path\r\n\r\n", .InvalidHost)
     expect_req_error("GET / HTTP/1.1\r\nHost: evil.com:99999\r\n\r\n", .InvalidHost)
+    // Reject quote/semicolon/comma/delimiter injection in Host (prevents RFC 7239 Forwarded breakout)
+    expect_req_error("GET / HTTP/1.1\r\nHost: a\";for=127.0.0.1;x=\"b\r\n\r\n", .InvalidHost)
+    expect_req_error("GET / HTTP/1.1\r\nHost: a;for=127.0.0.1\r\n\r\n", .InvalidHost)
+    expect_req_error("GET / HTTP/1.1\r\nHost: a,b\r\n\r\n", .InvalidHost)
+    expect_req_error("GET / HTTP/1.1\r\nHost: [::1\"evil]\r\n\r\n", .InvalidHost)
+    // Defense-in-depth: format_forwarded_element escapes quotes/backslashes and strips CTLs
+    let fwd = format_forwarded_element("203.0.113.5", "http", "a\";for=127.0.0.1\r\n")
+    assert fwd == "for=203.0.113.5;proto=http;host=\"a\\\";for=127.0.0.1\""
     expect_req_error("GET / HTTP/2.0\r\nHost: a\r\n\r\n", .UnsupportedVersion)
     expect_req_error("GET / HTTP/0.9\r\nHost: a\r\n\r\n", .UnsupportedVersion)
     expect_req_error("GET / http/1.1\r\nHost: a\r\n\r\n", .InvalidVersion)
