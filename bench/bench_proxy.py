@@ -2,18 +2,20 @@
 """
 MIT-licensed reproducible throughput & latency benchmark suite for bloodbal.
 
-Compiles a tiny non-blocking C HTTP/1.1 keep-alive upstream server and a
-multi-threaded C keep-alive load generator into a temp directory so that
-neither the upstream nor the client bottlenecks the native bloodbal proxy.
+Drives live HTTP/1.1 keep-alive and large-file benchmarks using native `bloodwrk`
+(https://github.com/mcroydon/bloodwrk) against a tiny non-blocking multi-threaded
+C upstream server so that neither the upstream nor the load generator bottlenecks bloodbal.
 
 Benchmarks:
   1. Direct-to-upstream keep-alive baseline (1, 8, 32 concurrent connections)
   2. bloodbal reverse proxy keep-alive (1, 8, 32 concurrent connections) + IdlePool hit%
-  3. Perlbal X-Reproxy-File (zero-copy sendfile) vs normal proxy body relay (4 MiB payload)
+  3. Multi-worker round-robin scaling (--workers 4 at 32c & 64c)
+  4. Perlbal X-Reproxy-File (zero-copy sendfile) vs normal proxy body relay (4 MiB payload)
 """
 
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -280,201 +282,25 @@ int main(int argc, char **argv) {
 }
 """
 
-LOAD_C = r"""
-#include <arpa/inet.h>
-#include <errno.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <pthread.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/socket.h>
-#include <time.h>
-#include <unistd.h>
-
-static uint64_t now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
-typedef struct {
-    int port;
-    const char *path;
-    uint64_t end_ns;
-    uint64_t ok;
-    uint64_t err;
-    uint64_t total_bytes;
-    uint64_t *lats;
-    size_t lat_cap;
-    size_t lat_len;
-} Worker;
-
-static int dial(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sa.sin_port = htons((uint16_t)port);
-    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-static void *run_worker(void *arg) {
-    Worker *w = (Worker *)arg;
-    char req[256];
-    int req_len = snprintf(req, sizeof(req),
-        "GET %s HTTP/1.1\r\nHost: bench.local\r\nConnection: keep-alive\r\n\r\n",
-        w->path);
-
-    size_t buf_cap = 65536;
-    char *buf = malloc(buf_cap);
-    size_t buf_len = 0;
-
-    int fd = dial(w->port);
-    if (fd < 0) { w->err++; free(buf); return NULL; }
-
-    while (now_ns() < w->end_ns) {
-        uint64_t t0 = now_ns();
-        ssize_t s = send(fd, req, (size_t)req_len, 0);
-        if (s != req_len) {
-            w->err++;
-            close(fd);
-            fd = dial(w->port);
-            buf_len = 0;
-            if (fd < 0) break;
-            continue;
-        }
-
-        // Read response head
-        char *hend = NULL;
-        while (!hend) {
-            if (buf_len >= buf_cap - 1) { w->err++; goto reconnect; }
-            ssize_t n = recv(fd, buf + buf_len, buf_cap - 1 - buf_len, 0);
-            if (n <= 0) { w->err++; goto reconnect; }
-            buf_len += (size_t)n;
-            buf[buf_len] = '\0';
-            hend = strstr(buf, "\r\n\r\n");
-        }
-
-        size_t head_len = (size_t)(hend - buf) + 4;
-        if (strncmp(buf, "HTTP/1.1 200", 12) != 0) {
-            w->err++;
-            goto reconnect;
-        }
-        size_t cl = 0;
-        char *clp = strstr(buf, "Content-Length:");
-        if (!clp) clp = strstr(buf, "content-length:");
-        if (clp && clp < hend) cl = (size_t)strtoull(clp + 15, NULL, 10);
-
-        size_t have_body = buf_len - head_len;
-        size_t body_read = have_body;
-        if (have_body >= cl) {
-            size_t leftover = have_body - cl;
-            if (leftover > 0) memmove(buf, buf + head_len + cl, leftover);
-            buf_len = leftover;
-        } else {
-            buf_len = 0;
-            while (body_read < cl) {
-                size_t want = cl - body_read;
-                if (want > buf_cap) want = buf_cap;
-                ssize_t n = recv(fd, buf, want, 0);
-                if (n <= 0) { w->err++; goto reconnect; }
-                body_read += (size_t)n;
-            }
-        }
-
-        uint64_t dt_us = (now_ns() - t0) / 1000ULL;
-        w->ok++;
-        w->total_bytes += cl;
-        if (w->lat_len < w->lat_cap) w->lats[w->lat_len++] = dt_us;
-        continue;
-
-    reconnect:
-        close(fd);
-        fd = dial(w->port);
-        buf_len = 0;
-        if (fd < 0) break;
-    }
-
-    if (fd >= 0) close(fd);
-    free(buf);
-    return NULL;
-}
-
-static int cmp_u64(const void *a, const void *b) {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x > y) - (x < y);
-}
-
-int main(int argc, char **argv) {
-    if (argc < 5) return 2;
-    int port = atoi(argv[1]);
-    const char *path = argv[2];
-    int threads = atoi(argv[3]);
-    double secs = atof(argv[4]);
-
-    Worker *ws = calloc((size_t)threads, sizeof(Worker));
-    pthread_t *tids = calloc((size_t)threads, sizeof(pthread_t));
-    uint64_t start = now_ns();
-    uint64_t end = start + (uint64_t)(secs * 1e9);
-
-    for (int i = 0; i < threads; i++) {
-        ws[i].port = port;
-        ws[i].path = path;
-        ws[i].end_ns = end;
-        ws[i].lat_cap = 200000;
-        ws[i].lats = malloc(ws[i].lat_cap * sizeof(uint64_t));
-        pthread_create(&tids[i], NULL, run_worker, &ws[i]);
-    }
-    uint64_t total_ok = 0, total_err = 0, total_bytes = 0;
-    size_t total_lats = 0;
-    for (int i = 0; i < threads; i++) {
-        pthread_join(tids[i], NULL);
-        total_ok += ws[i].ok;
-        total_err += ws[i].err;
-        total_bytes += ws[i].total_bytes;
-        total_lats += ws[i].lat_len;
-    }
-    double elapsed = (double)(now_ns() - start) / 1e9;
-
-    uint64_t *all = malloc((total_lats ? total_lats : 1) * sizeof(uint64_t));
-    size_t off = 0;
-    for (int i = 0; i < threads; i++) {
-        memcpy(all + off, ws[i].lats, ws[i].lat_len * sizeof(uint64_t));
-        off += ws[i].lat_len;
-        free(ws[i].lats);
-    }
-    qsort(all, total_lats, sizeof(uint64_t), cmp_u64);
-    uint64_t p50 = total_lats ? all[(size_t)(total_lats * 0.50)] : 0;
-    uint64_t p95 = total_lats ? all[(size_t)(total_lats * 0.95)] : 0;
-    uint64_t p99 = total_lats ? all[(size_t)(total_lats * 0.99)] : 0;
-
-    printf("{\"ok\":%llu,\"err\":%llu,\"elapsed\":%.4f,\"rps\":%.1f,\"mb_s\":%.1f,\"p50_us\":%llu,\"p95_us\":%llu,\"p99_us\":%llu}\n",
-        (unsigned long long)total_ok,
-        (unsigned long long)total_err,
-        elapsed,
-        (double)total_ok / elapsed,
-        ((double)total_bytes / (1024.0 * 1024.0)) / elapsed,
-        (unsigned long long)p50,
-        (unsigned long long)p95,
-        (unsigned long long)p99);
-
-    free(all);
-    free(ws);
-    free(tids);
-    return 0;
-}
-"""
+def find_bloodwrk():
+    candidates = []
+    if len(sys.argv) > 3:
+        candidates.append(sys.argv[3])
+    env_bin = os.environ.get("BLOODWRK_BIN")
+    if env_bin:
+        candidates.append(env_bin)
+    which_bin = shutil.which("bloodwrk")
+    if which_bin:
+        candidates.append(which_bin)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates.append(os.path.join(repo_root, "..", "bloodwrk", "target", "bloodwrk"))
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return os.path.abspath(path)
+    raise SystemExit(
+        "bloodwrk binary not found. Install or build https://github.com/mcroydon/bloodwrk "
+        "and put `bloodwrk` on PATH or set BLOODWRK_BIN=/path/to/bloodwrk."
+    )
 
 
 def free_port():
@@ -499,19 +325,15 @@ def wait_ready(port, path="/ok"):
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else "./target/bloodbal"
     secs = float(sys.argv[2]) if len(sys.argv) > 2 else 2.5
+    bloodwrk_bin = find_bloodwrk()
     blob_bytes = 4 * 1024 * 1024  # 4 MiB
 
     with tempfile.TemporaryDirectory(prefix="bloodbal_bench_") as td:
         up_c = os.path.join(td, "upstream.c")
         up_bin = os.path.join(td, "upstream")
-        ld_c = os.path.join(td, "load.c")
-        ld_bin = os.path.join(td, "load")
         with open(up_c, "w") as f:
             f.write(UPSTREAM_C)
-        with open(ld_c, "w") as f:
-            f.write(LOAD_C)
         subprocess.run(["cc", "-O2", "-pthread", "-o", up_bin, up_c], check=True)
-        subprocess.run(["cc", "-O2", "-pthread", "-o", ld_bin, ld_c], check=True)
 
         media_dir = os.path.join(td, "media")
         os.makedirs(media_dir, exist_ok=True)
@@ -569,12 +391,37 @@ pool = "app"
             wait_ready(mw_port, "/ok")
 
             def run_load(port, path, concurrency, dur=secs):
-                # Short warmup
-                subprocess.run([ld_bin, str(port), path, str(concurrency), "0.3"], check=True, capture_output=True)
-                out = subprocess.check_output([ld_bin, str(port), path, str(concurrency), str(dur)], text=True)
-                return json.loads(out)
+                dur_ms = max(100, int(dur * 1000))
+                workers = min(concurrency, 4)
+                out = subprocess.check_output(
+                    [
+                        bloodwrk_bin,
+                        "-c", str(concurrency),
+                        "-t", str(workers),
+                        "-d", f"{dur_ms}ms",
+                        "--warmup", "300ms",
+                        "--no-tui",
+                        "-o", "json",
+                        f"http://127.0.0.1:{port}{path}",
+                    ],
+                    text=True,
+                )
+                d = json.loads(out)
+                elapsed = max(0.001, float(d["elapsed_sec"]))
+                lat = d["latency_us"]
+                status = d.get("status", {})
+                non_2xx = max(0, int(d["completed"]) - int(status.get("2xx", 0)))
+                return {
+                    "rps": float(d["rps"]),
+                    "mb_s": (float(d["bytes_read"]) / (1024.0 * 1024.0)) / elapsed,
+                    "p50_us": int(lat["p50"]),
+                    "p95_us": int(lat["p95"]),
+                    "p99_us": int(lat["p99"]),
+                    "err": int(d["errors"]) + non_2xx,
+                }
 
-            print(f"=== bloodbal HTTP/1.1 Keep-Alive Benchmark ({secs:.1f}s per run, loopback) ===")
+            bw_ver = subprocess.check_output([bloodwrk_bin, "--version"], text=True).strip()
+            print(f"=== bloodbal HTTP/1.1 Keep-Alive Benchmark ({secs:.1f}s per run, loopback, loadgen: {bw_ver}) ===")
             print(f"{'Scenario':<34} {'Conc':>4} {'Req/s':>10} {'P50 us':>8} {'P95 us':>8} {'P99 us':>8} {'Err':>5}")
             print("-" * 83)
 

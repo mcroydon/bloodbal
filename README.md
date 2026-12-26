@@ -90,7 +90,7 @@ Invalid TOML or policy errors on `SIGHUP` are rejected while keeping the previou
 
 ## Benchmarks (Apple M2, Blood `0.0.23`, `--opt 3 --lto thin`)
 
-Reproduce with `blood bench` and `python3 bench/bench_proxy.py ./target/bloodbal`:
+Reproduce with `blood bench` and `python3 bench/bench_proxy.py ./target/bloodbal` (powered by native [`bloodwrk`](https://github.com/mcroydon/bloodwrk)):
 
 | Benchmark | Throughput / Median | P99 / Peak RSS |
 |---|---|---|
