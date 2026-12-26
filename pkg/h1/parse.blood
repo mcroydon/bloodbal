@@ -399,8 +399,7 @@ priv fn is_valid_port_bytes(b: [u8]) -> bool {
     }
 }
 
-/// Accumulated semantic state extracted while scanning header lines (zero-alloc Copy).
-@derive(Copy)
+/// Accumulated semantic state extracted while scanning header lines (zero-alloc move-only).
 priv struct HeaderScanMeta {
     host: Option<Span>
     content_length: Option<u64>
@@ -417,7 +416,6 @@ priv struct HeaderScanMeta {
     head_end: u64
 }
 
-@derive(Copy)
 priv enum HeadersParse {
     Complete { state: HeaderScanMeta }
     Incomplete

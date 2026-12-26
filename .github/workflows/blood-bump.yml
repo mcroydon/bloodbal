@@ -55,7 +55,7 @@ jobs:
 
       - name: Setup latest Blood toolchain
         if: steps.versions.outputs.needs_bump == 'true'
-        uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
+        uses: anomalyco/blood/.github/actions/setup-blood@41b020de0f8213cccfbd1d538d937ca0eb4b9c1a # v0.0.24
         with:
           version: ${{ steps.versions.outputs.latest }}
 

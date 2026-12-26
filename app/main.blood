@@ -98,6 +98,17 @@ priv fn close_raw_sock(raw_fd: i32) needs { std.sys.Net } {
     }
 }
 
+/// Configuration parameters cloned into each multi-worker reactor thread.
+priv struct WorkerConfig {
+    config_path: str
+    listen_str: str
+    upstream_str: str
+    admin_str: str
+    access_log_str: str
+    allow_non_loopback: bool
+    drain_ms: u64
+}
+
 /// Runs one worker reactor in multi-worker round-robin handoff mode.
 priv fn run_worker(
     worker_id: u32,
@@ -105,25 +116,19 @@ priv fn run_worker(
     is_unix: bool,
     raw_wake_r: i32,
     inbox: std.sync.Channel<i32>,
-    config_path: str,
-    listen_str: str,
-    upstream_str: str,
-    admin_str: str,
-    access_log_str: str,
-    allow_non_loopback: bool,
-    drain_ms: u64,
+    wcfg: WorkerConfig,
     stop_flag: std.sync.Atomic<bool>,
     reload_gen: std.sync.Atomic<u64>,
 ) -> engine.Stats needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let worker_args = Args {
-        config: config_path.clone(),
-        listen: listen_str.clone(),
-        upstream: upstream_str.clone(),
-        admin: if worker_id == 0u32 { admin_str.clone() } else { "" },
-        allow_non_loopback,
-        drain_ms,
+        config: wcfg.config_path.clone(),
+        listen: wcfg.listen_str.clone(),
+        upstream: wcfg.upstream_str.clone(),
+        admin: if worker_id == 0u32 { wcfg.admin_str.clone() } else { "" },
+        allow_non_loopback: wcfg.allow_non_loopback,
+        drain_ms: wcfg.drain_ms,
         workers: 1u32,
-        access_log: access_log_str.clone(),
+        access_log: wcfg.access_log_str.clone(),
         check_config: false,
         top: false,
     }
@@ -154,7 +159,7 @@ priv fn run_worker(
     let default_peer = default_tcp_peer(eng.config.listen)
     let wake_r = std.os.from_raw(raw_wake_r)
     provide { proxy.PeerInfo.Fixed(default_peer) } {
-        eng.serve_worker_with_log(is_unix, move wake_r, drain_ms, { mut out =>
+        eng.serve_worker_with_log(is_unix, move wake_r, wcfg.drain_ms, { mut out =>
             let _ = std.sync.Channel.drain(inbox, mut out)
         }, { =>
             if stop_flag.load(.Acquire) {
@@ -163,7 +168,7 @@ priv fn run_worker(
             let cur_gen = reload_gen.load(.Acquire)
             if cur_gen != seen_gen {
                 seen_gen = cur_gen
-                if !config_path.is_empty() {
+                if !wcfg.config_path.is_empty() {
                     let reloaded = try {
                         let next_cfg = load_config(worker_args)?
                         if worker_id > 0u32 {
@@ -309,13 +314,22 @@ pub fn main() -> u8 needs {
                 woken.push(false)
             }
 
+            let wcfg = WorkerConfig {
+                config_path: cfg_p.clone(),
+                listen_str: lis_p,
+                upstream_str: up_p,
+                admin_str: adm_p,
+                access_log_str: log_p,
+                allow_non_loopback: allow_nl,
+                drain_ms,
+            }
             let total_stats = provide { std.tasks.PoolTasks } {
                 scope {
                     let tasks: Vec<std.tasks.Task<engine.Stats, std.sys.IoError>> = []
                     for wi in 0u32..n_workers {
                         let wr_raw = wake_rs[wi.to_u64()]
                         let t = fork {
-                            run_worker(wi, n_workers, is_unix, wr_raw, channels[wi.to_u64()], cfg_p, lis_p, up_p, adm_p, log_p, allow_nl, drain_ms, stop_flag, reload_gen)?
+                            run_worker(wi, n_workers, is_unix, wr_raw, channels[wi.to_u64()], wcfg, stop_flag, reload_gen)?
                         }
                         tasks.push(move t)
                     }

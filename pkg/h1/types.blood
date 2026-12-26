@@ -273,8 +273,8 @@ pub struct ResponseHead {
     pub head_len: u64
 }
 
-/// Copy-only metadata from a parsed HTTP/1.1 request head (headers written into caller's scratch `Vec<Header>`).
-@derive(Eq, Show, Copy)
+/// Zero-allocation metadata from a parsed HTTP/1.1 request head (headers written into caller's scratch `Vec<Header>`).
+@derive(Eq, Show)
 pub struct RequestHeadMeta {
     pub method: Method
     pub method_span: Span
@@ -307,7 +307,7 @@ pub struct ResponseHeadMeta {
 }
 
 /// Result of zero-allocation `parse_request_head_into`.
-@derive(Eq, Show, Copy)
+@derive(Eq, Show)
 pub enum RequestMetaParse {
     Complete { meta: RequestHeadMeta }
     Incomplete

@@ -463,25 +463,31 @@ priv fn rewrite_target(path: [u8], query: [u8], cr: CompiledRoute) -> str {
     out.to_str() ?? "/"
 }
 
+/// Zero-allocation target-rewriting options passed to `write_rewritten_target`.
+@derive(Eq, Show, Copy)
+pub struct TargetRewrite {
+    pub pq_span: h1.Span
+    pub path_end: u64
+    pub strip_prefix: bool
+    pub prefix_len: u64
+    pub is_asterisk: bool
+}
+
 /// Writes rewritten target (`path` + optional `query`) straight into `out` with zero heap allocations.
 pub fn write_rewritten_target(
     mut out: std.bytes.Bytes,
     raw_target: [u8],
-    pq_span: h1.Span,
-    path_end: u64,
-    strip_prefix: bool,
-    prefix_len: u64,
-    is_asterisk: bool,
+    rw: TargetRewrite,
 ) {
-    if is_asterisk {
+    if rw.is_asterisk {
         out.push_byte('*')
         return
     }
-    let pq = pq_span.slice(raw_target)
-    let path = pq[0..path_end]
-    let query = pq[path_end..pq.len()]
-    if strip_prefix && prefix_len > 1 && prefix_len <= path.len() {
-        let rest = path[prefix_len..path.len()]
+    let pq = rw.pq_span.slice(raw_target)
+    let path = pq[0..rw.path_end]
+    let query = pq[rw.path_end..pq.len()]
+    if rw.strip_prefix && rw.prefix_len > 1 && rw.prefix_len <= path.len() {
+        let rest = path[rw.prefix_len..path.len()]
         let trim_start = loop (k: u64 = 0u64) {
             if k >= rest.len() || rest[k] != '/' { break k }
             continue(k + 1u64)
@@ -565,7 +571,8 @@ pub fn Router.resolve(r: Router, host: [u8], raw_target: [u8]) -> RouteMatch {
         .NotFound => .NotFound
         .Matched { route_idx, pool_idx, strip_prefix, prefix_len, pq_span, path_end, is_asterisk } => {
             let out = std.bytes.Bytes.with_capacity(pq_span.len() + 1u64)
-            write_rewritten_target(mut out, raw_target, pq_span, path_end, strip_prefix, prefix_len, is_asterisk)
+            let rw = TargetRewrite { pq_span, path_end, strip_prefix, prefix_len, is_asterisk }
+            write_rewritten_target(mut out, raw_target, rw)
             .Matched {
                 route_idx,
                 pool_idx,

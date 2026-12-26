@@ -713,7 +713,7 @@ priv fn emit_access_log(mut eng: Engine, s: u64, status: u16, bytes_sent: u64) {
 }
 
 /// Transitions slot `s` to flush a plain-text HTTP error response and close.
-priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, s: u64, status: u16, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, s: u64, status: u16, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     emit_access_log(mut eng, s, status, body.len())
     release_slot_spool(mut eng, s)
     release_slot_resources(mut eng, mut poll, s, false, now)
@@ -729,7 +729,7 @@ priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, s: u64, status: u
 }
 
 /// Sends RFC 9110 §15.5.6 `405 Method Not Allowed` with mandatory `Allow` header and closes.
-priv fn fail_method_not_allowed(mut eng: Engine, mut poll: std.sys.Poller, s: u64, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+priv fn fail_method_not_allowed(mut eng: Engine, mut poll: std.sys.Poller, s: u64, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     emit_access_log(mut eng, s, 405u16, body.len())
     release_slot_spool(mut eng, s)
     release_slot_resources(mut eng, mut poll, s, false, now)
@@ -1459,10 +1459,11 @@ priv fn try_parse_request(
                 } else {
                     ""
                 }
+                let rw = proxy.TargetRewrite { pq_span, path_end, strip_prefix, prefix_len, is_asterisk }
                 if want_log {
                     eng.slots[s].req_method_str = std.bytes.to_str(meta.method_span.slice(wire)) ?? "GET"
                     let tbuf = std.bytes.Bytes.with_capacity(pq_span.len() + 1u64)
-                    proxy.write_rewritten_target(mut tbuf, target_bytes, pq_span, path_end, strip_prefix, prefix_len, is_asterisk)
+                    proxy.write_rewritten_target(mut tbuf, target_bytes, rw)
                     eng.slots[s].req_target = tbuf.to_str() ?? "/"
                     eng.slots[s].req_host = std.bytes.to_str(host_bytes) ?? ""
                 }
@@ -1471,7 +1472,7 @@ priv fn try_parse_request(
                 utx.clear()
                 utx.push_bytes(meta.method_span.slice(wire))
                 utx.push_byte(' ')
-                proxy.write_rewritten_target(mut utx, target_bytes, pq_span, path_end, strip_prefix, prefix_len, is_asterisk)
+                proxy.write_rewritten_target(mut utx, target_bytes, rw)
                 utx.push_str(" HTTP/1.1\r\n")
 
                 for i in 0u64..eng.scratch_headers.len() {
@@ -1545,7 +1546,8 @@ priv fn try_parse_request(
             }
             let method_str = std.bytes.to_str(meta.method_span.slice(wire)) ?? "GET"
             let tbuf = std.bytes.Bytes.with_capacity(pq_span.len() + 1u64)
-            proxy.write_rewritten_target(mut tbuf, target_bytes, pq_span, path_end, strip_prefix, prefix_len, is_asterisk)
+            let rw = proxy.TargetRewrite { pq_span, path_end, strip_prefix, prefix_len, is_asterisk }
+            proxy.write_rewritten_target(mut tbuf, target_bytes, rw)
             let rewritten = tbuf.to_str() ?? "/"
 
             eng.slots[s].req_method = meta.method
