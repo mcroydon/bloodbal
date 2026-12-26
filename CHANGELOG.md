@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-26
+
+Built and verified on **Blood `0.0.24`**.
+
+### Changed
+- **Blood `0.0.24` toolchain & dependency upgrade**: Updated `workspace.blood`, all 8 locked dependencies in `package.lock`, `SECURITY.md`, and SHA-pinned `setup-blood` workflows (`ci.yml`, `release.yml`, `blood-bump.yml`) to Blood `0.0.24` (`41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`).
+- **API & lint refinements for `0.0.24` (`pkg/h1`, `pkg/proxy`, `pkg/engine`, `app`)**: Removed `Copy` from large parse-metadata structs (`h1.RequestHeadMeta`, `HeaderScanMeta`), grouped `proxy.write_rewritten_target` flags into `proxy.TargetRewrite`, grouped multi-worker strings into `WorkerConfig`, and removed unused `std.sys.Clock` capability requirements from `fail_client` / `fail_method_not_allowed` to maintain zero workspace `blood lint` findings.
+
 ## [0.2.4] — 2026-12-26
 
 HTTP/1.1 CVE hardening, black-box wire verification, and continuous CVE tracking release built and verified on **Blood `0.0.23`**.
