@@ -38,6 +38,8 @@ A strict, pure-Blood HTTP/1.1 reverse proxy and internal reproxy in the spirit o
 - [`app`](app/) (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]`) — `bloodbal` CLI binary (zero-config mode + TOML config, `--workers N` cross-platform round-robin worker scaling, `--access-log`, `SIGHUP` hot-reload, graceful `SIGINT`/`SIGTERM` drain, and interactive `pkg/tui` `--top` live dashboard).
 - [`docs/decisions`](docs/decisions/) — Architecture Decision Records (`ADR-0001` onward).
 - [`docs/rfc-matrix.md`](docs/rfc-matrix.md) — RFC 9110 / RFC 9112 requirement traceability matrix.
+- [`docs/NOT-SUPPORTED.md`](docs/NOT-SUPPORTED.md) — Explicit "strict on purpose" specification of refused HTTP/1.1 features and the CVE classes they eliminate.
+- [`security/CVE-MATRIX.md`](security/CVE-MATRIX.md) — Auto-generated verification matrix for 26 tracked HTTP/1.1 & reverse-proxy CVEs (backed by [`security/cve-index.json`](security/cve-index.json) and live wire probes).
 
 ## Quickstart
 
@@ -116,13 +118,13 @@ Because Blood is pre-alpha and any runtime trap (`bounds_check`, integer overflo
 3. **Seeded fuzz & property tests (`blood test --seeds 512`)**
    - `std.Tape` fuzzers feed arbitrary raw bytes into request, response, chunked, PROXY protocol, Range, and host/path parsers asserting **zero runtime traps**, alongside chunked encode→decode round-trip properties at arbitrary split boundaries.
 4. **Live loopback E2E & headless TUI suites (`pkg/engine`, `app`)**
-   - 62 total Blood tests including live loopback integration tests for keep-alive `IdlePool` reuse, `100-continue` + chunked framing, `103 Early Hints` + `Max-Forwards`, `X-Reproxy-File` (`sendfile`, `206`/`416`, escape denial), `X-Reproxy-URL` (+ metadata SSRF block), blind `101 Upgrade` tunneling, active HTTP health checks, slow-client upload disk spooling, live config hot-reload, round-robin multi-worker balancing, security regression suites, and headless `pkg/tui` (`tui.TestApp` + `tui.lint_layout`) rendering.
-5. **Black-box RFC 9112 / RFC 9110 wire probes ([conformance/runners/rfc9112_probe.py](conformance/runners/rfc9112_probe.py))**
-   - 44 raw-socket probes run directly against the compiled `--opt 3 --lto thin` binary on every CI run and release build, verifying exact HTTP status codes, header scrubbing, admin endpoints, CSRF/DNS-rebinding defenses, and zero process traps.
+   - 65 total Blood tests including live loopback integration tests for keep-alive `IdlePool` reuse, `100-continue` + chunked framing, `103 Early Hints` + `Max-Forwards`, `X-Reproxy-File` (`sendfile`, `206`/`416`, escape denial), `X-Reproxy-URL` (+ metadata SSRF block), blind `101 Upgrade` tunneling, active HTTP health checks, slow-client upload disk spooling, live config hot-reload, round-robin multi-worker balancing, security regression suites, and headless `pkg/tui` (`tui.TestApp` + `tui.lint_layout`) rendering.
+5. **Black-box RFC 9112 & CVE wire probes ([rfc9112_probe.py](conformance/runners/rfc9112_probe.py), [cve_probe.py](conformance/runners/cve_probe.py))**
+   - 44 raw-socket RFC 9112 probes plus **26 live HTTP/1.1 & reverse-proxy CVE probes paired with 11 valid negative controls** (38 checks total) run directly against the compiled `--opt 3 --lto thin` binary on every CI run and release build, verifying exact status codes, split-TCP framing, keep-alive desync isolation, `CVE-MATRIX.md` freshness, and zero process traps. A weekly [`cve-watch.yml`](.github/workflows/cve-watch.yml) workflow monitors NVD for new `CWE-444` / HTTP/1.1 CVEs not yet in [`security/cve-index.json`](security/cve-index.json).
 6. **Third-party MIT conformance verification**
-   - Validated against MIT-licensed external HTTP/1.1 test suites — including `http-arena/Http11Probe` (155 live smuggling, malformed-input, normalization, and compliance cases) and `nodejs/llhttp` strict request fixtures — with regressions folded permanently into `rfc9112_probe.py`.
+   - Validated against MIT-licensed external HTTP/1.1 test suites — including `http-arena/Http11Probe` (155 live smuggling, malformed-input, normalization, and compliance cases) and `nodejs/llhttp` strict request fixtures — with regressions folded permanently into `rfc9112_probe.py` and `cve_probe.py`.
 
-For requirement-by-requirement RFC coverage (including intentional non-goals like RFC 9111 caching and known pre-alpha caveats like `ADR-0006` direct-TCP `peer_addr`), see [docs/rfc-matrix.md](docs/rfc-matrix.md), [ROADMAP.md](ROADMAP.md), and [SECURITY.md](SECURITY.md).
+For requirement-by-requirement RFC coverage, deliberately refused wire features, and tracked CVE evidence boundaries, see [docs/rfc-matrix.md](docs/rfc-matrix.md), [docs/NOT-SUPPORTED.md](docs/NOT-SUPPORTED.md), [security/CVE-MATRIX.md](security/CVE-MATRIX.md), [ROADMAP.md](ROADMAP.md), and [SECURITY.md](SECURITY.md).
 
 ### Running the Full Suite Locally
 
@@ -135,6 +137,7 @@ blood lint
 blood bench
 blood build bloodbal.main --opt 3 --lto thin -o target/bloodbal
 python3 conformance/runners/rfc9112_probe.py ./target/bloodbal
+python3 conformance/runners/cve_probe.py ./target/bloodbal --check
 python3 bench/bench_proxy.py ./target/bloodbal
 ```
 
