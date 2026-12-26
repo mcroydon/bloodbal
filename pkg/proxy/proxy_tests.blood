@@ -339,3 +339,25 @@ test "UpstreamPool active health check thresholds and TOML validation" {
     let bad_toml = "listen = \"127.0.0.1:8080\"\n[[pools]]\nname = \"api\"\nhealth_check_path = \"healthz\"\nbackends = [\"127.0.0.1:3001\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"api\"\n"
     assert (try Config.from_toml(bad_toml)).is_err()
 }
+
+test "UpstreamPool.release_cancel decrements active_conns without incrementing failures or ejecting" {
+    let cfg = PoolConfig {
+        name: "cancel",
+        balance: .RoundRobin,
+        max_failures: 2u32,
+        eject_ms: 10_000u64,
+        backends: [
+            BackendConfig { addr: parse_backend_addr("127.0.0.1:3001")? },
+        ],
+    }
+    let pool = UpstreamPool.from_config(cfg)
+    for _ in 0u64..5u64 {
+        assert pool.pick(100u64, .None) == .Some(0u32)
+        pool.release_cancel(0u32)
+    }
+    assert pool.healthy_count(100u64) == 1u64
+    assert match pool.stats(0u32, 100u64) {
+        .Some(st) => st.active_conns == 0u32 && st.consecutive_failures == 0u32 && st.total_errors == 0u64 && !st.ejected
+        .None => false
+    }
+}

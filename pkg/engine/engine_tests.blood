@@ -1354,3 +1354,73 @@ test "security: keep-alive requests preserve peer X-Forwarded-For and Forwarded 
         assert !r2.contains("7.7.7.7")
     }
 }
+
+/// Mock backend that sends response headers + partial body on `/slow` and waits for the
+/// proxy to close the upstream socket (zero sleeps, deterministic mid-flight abort),
+/// and responds immediately with `200 OK` on `/fast`.
+priv fn run_abort_resilient_backend(raw_listener: i32, total_conns: u64) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw_listener)
+    defer { std.sys.Net.close_quiet(move listener) }
+    for _ in 0u64..total_conns {
+        let accepted = try std.sys.Net.accept(listener)
+        let .Ok(conn) = move accepted else { break }
+        let buf = std.bytes.Bytes.new()
+        let got = read_mock_req(conn, mut buf)
+        if got is .Some((head, wire, _)) {
+            let target = std.bytes.to_str(head.target.slice(wire)) ?? ""
+            if target == "/slow" {
+                let partial = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello"
+                std.sys.Net.send(conn, std.bytes.of_str(partial)) ?? ()
+                // Block until proxy tears down upstream socket after downstream client aborts.
+                let _ = read_all_str(conn)
+            } else {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nalive"
+                std.sys.Net.send(conn, std.bytes.of_str(resp)) ?? ()
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "security: client disconnects mid-request must not eject a healthy backend" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+        let (up_port, up_raw) = bind_ephemeral()?
+        let (proxy_port, proxy_raw) = bind_ephemeral()?
+        let (admin_port, admin_raw) = bind_ephemeral()?
+
+        // max_failures = 2, eject_ms = 60000 -> if client aborts were miscounted as upstream failures,
+        // 5 aborted clients would eject the backend for 60s and cause the 6th request to return 503.
+        let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\nadmin = \"127.0.0.1:$admin_port\"\n[[pools]]\nname = \"app\"\nmax_failures = 2\neject_ms = 60000\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
+        let stop = std.sync.Atomic.new(false)
+
+        let (final_resp, pools_json) = scope {
+            let t_up = fork { run_abort_resilient_backend(up_raw, 6u64) }
+            let t_proxy = fork { run_proxy_with_admin_raw(toml_cfg, proxy_raw, admin_raw, stop)? }
+
+            // 5 clients send GET /slow, receive initial bytes (proving upstream is active), then abort mid-body.
+            for _ in 0u64..5u64 {
+                let c_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)
+                if move c_res is .Ok(c) {
+                    let _ = try std.sys.Net.send(c, std.bytes.of_str("GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"))
+                    let rx = std.bytes.Bytes.new()
+                    let _ = read_until(c, mut rx, "\r\n\r\nhello")
+                    std.sys.Net.close_quiet(move c)
+                }
+            }
+
+            // 6th healthy client must still receive 200 OK (not 503) and backend must remain un-ejected.
+            let resp = roundtrip_close(proxy_port, "GET /fast HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            let pj = roundtrip_close(admin_port, "GET /pools HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t_up)
+            let _ = std.tasks.Task.join(move t_proxy)
+            (move resp, move pj)
+        }
+
+        assert final_resp.contains("HTTP/1.1 200 OK")
+        assert final_resp.ends_with("\r\n\r\nalive")
+        assert pools_json.contains("\"ejected\":false")
+        assert pools_json.contains("\"total_errors\":0")
+    }
+}

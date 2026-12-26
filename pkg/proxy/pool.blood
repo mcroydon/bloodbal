@@ -262,6 +262,18 @@ pub fn UpstreamPool.release_err(mut p: UpstreamPool, idx: u32, now_ms: u64) {
     }
 }
 
+/// Releases an active connection slot on backend `idx` without blaming or ejecting it.
+/// Used when the downstream client disconnects mid-request, a 101 tunnel ends, or the proxy shuts down.
+pub fn UpstreamPool.release_cancel(mut p: UpstreamPool, idx: u32) {
+    let i = idx.to_u64()
+    if i >= p.backends.len() {
+        return
+    }
+    if p.backends[i].active_conns > 0u32 {
+        p.backends[i].active_conns = p.backends[i].active_conns - 1u32
+    }
+}
+
 /// Perlbal-style live admin control: mark backend `idx` as draining (stops receiving new traffic).
 pub fn UpstreamPool.set_draining(mut p: UpstreamPool, idx: u32, draining: bool) -> bool {
     let i = idx.to_u64()

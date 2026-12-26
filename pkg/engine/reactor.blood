@@ -611,17 +611,30 @@ priv fn release_slot_spool(mut eng: Engine, s: u64) needs { std.sys.Fs } {
 }
 
 /// Closes client slot `s` completely and frees all owned FDs/buffers.
-priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+/// Only blames the upstream pool (`release_err`) when `blame_upstream` is true;
+/// client disconnects, tunnel closes, and proxy shutdowns call `release_cancel`
+/// so flaky or hostile clients cannot eject healthy backends.
+priv fn close_slot_with_err(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    s: u64,
+    blame_upstream: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let phase = eng.slots[s].phase
     if phase == .Free {
         return
     }
-    // If an upstream request was still active on a pool backend, record error release.
+    // Release active upstream slot accounting without falsely ejecting healthy backends on client abort.
     let had_upstream = phase == .ConnectUpstream || phase == .SendUpstream || phase == .ReadRespHead || phase == .RelayRespBody || phase == .Tunnel
     if had_upstream && !eng.slots[s].is_reproxy_url && eng.slots[s].upstream_fd >= 0i32 && eng.slots[s].upstream_gen == eng.config_gen {
         let pidx = eng.slots[s].pool_idx.to_u64()
         if pidx < eng.pools.len() {
-            eng.pools[pidx].release_err(eng.slots[s].backend_idx, now)
+            if blame_upstream {
+                eng.pools[pidx].release_err(eng.slots[s].backend_idx, now)
+            } else {
+                eng.pools[pidx].release_cancel(eng.slots[s].backend_idx)
+            }
         }
     }
     release_slot_resources(mut eng, mut poll, s, false, now)
@@ -654,6 +667,11 @@ priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) 
     } else if eng.active_conns > 0u32 {
         eng.active_conns = eng.active_conns - 1u32
     }
+}
+
+/// Closes client slot `s` completely without blaming the upstream backend.
+priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    close_slot_with_err(mut eng, mut poll, s, false, now)
 }
 
 /// Records a formatted access log line into `eng.pending_logs` if access logging is enabled.
@@ -1667,7 +1685,7 @@ priv fn advance_resp_body(
                         break true
                     }
                     .Error { err: _ } => {
-                        close_slot(mut eng, mut poll, s, now)
+                        close_slot_with_err(mut eng, mut poll, s, true, now)
                         return
                     }
                 }
@@ -1718,7 +1736,7 @@ priv fn advance_resp_body(
         }
     } else if upstream_eof {
         // Upstream closed prematurely mid-body (cannot recover after headers sent).
-        close_slot(mut eng, mut poll, s, now)
+        close_slot_with_err(mut eng, mut poll, s, true, now)
     }
 }
 
@@ -2361,7 +2379,7 @@ priv fn on_slot_event(
                     break
                 }
                 .Failed => {
-                    close_slot(mut eng, mut poll, s, now)
+                    close_slot_with_err(mut eng, mut poll, s, true, now)
                     return
                 }
             }
