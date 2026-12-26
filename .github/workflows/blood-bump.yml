@@ -100,8 +100,9 @@ jobs:
             BLOOD_TOOLCHAIN="$LATEST" blood build bloodbal.main --opt 3 --lto thin -o target/bloodbal
             ./target/bloodbal -c examples/bloodbal.toml --check-config
 
-            echo "=== RFC 9112 black-box conformance ==="
+            echo "=== RFC 9112 & CVE black-box conformance ==="
             python3 conformance/runners/rfc9112_probe.py ./target/bloodbal
+            python3 conformance/runners/cve_probe.py ./target/bloodbal --check
           } 2>&1 | tee "$LOG_FILE"
 
       - name: Open or update bump PR on success

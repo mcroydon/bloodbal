@@ -51,12 +51,13 @@ jobs:
           blood build bloodbal.main --opt 3 --lto thin -o "dist/$TARGET_NAME"
           chmod +x "dist/$TARGET_NAME"
 
-      - name: Verify binary with example config and RFC 9112 probes
+      - name: Verify binary with example config, RFC 9112, and CVE probes
         env:
           TARGET_NAME: ${{ matrix.target_name }}
         run: |
           "./dist/$TARGET_NAME" -c examples/bloodbal.toml --check-config
           python3 conformance/runners/rfc9112_probe.py "./dist/$TARGET_NAME"
+          python3 conformance/runners/cve_probe.py "./dist/$TARGET_NAME" --check
 
       - name: Compute SHA256 checksum
         env:

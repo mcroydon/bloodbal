@@ -61,3 +61,6 @@ jobs:
 
       - name: Run RFC 9112 black-box conformance probe
         run: python3 conformance/runners/rfc9112_probe.py ./target/bloodbal
+
+      - name: Run HTTP/1.1 CVE black-box wire probes and verify CVE-MATRIX
+        run: python3 conformance/runners/cve_probe.py ./target/bloodbal --check
