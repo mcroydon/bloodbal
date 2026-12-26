@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.4] — 2026-12-26
+
+HTTP/1.1 CVE hardening, black-box wire verification, and continuous CVE tracking release built and verified on **Blood `0.0.23`**.
+
+The CVE tracking ledger, `NOT-SUPPORTED.md` strict-on-purpose policy, and negative-control wire verification approach are directly inspired by [`davidfowl/wirelab`](https://github.com/davidfowl/wirelab).
+
+### Security
+- **Refuse request chunk extensions & bound aggregate chunk framing (`pkg/h1`, `pkg/engine`)**: Incoming client requests now refuse RFC 9112 §7.1.1 chunk extensions (`5;ext=1`) with `400 Bad Request` (`ChunkExtForbidden`, mitigating `CVE-2025-55315` and `CVE-2024-22019`), while upstream responses continue permitting bounded valid extensions via `ChunkDecoder.new_response`. Added cumulative chunk framing accounting (`max_chunk_framing_bytes + total_decoded / 8`, default base `65,536` bytes) returning `400` (`ChunkFramingTooLarge`) to stop tiny-chunk framing/CPU floods (`CVE-2023-39326`, `CVE-2024-22019`).
+- **Reject empty `Host` labels (`pkg/h1`)**: Tightened `is_valid_host_value` to reject leading dots and consecutive dots (`.`, `..`, `.example.com`, `a..b`, `example.com..`) while keeping single trailing FQDN root dots (`example.com.`) valid and zero-alloc (`CVE-2022-24761`).
+- **Guard early upstream replies against `IdlePool` desync (`pkg/engine`)**: `SendUpstream` now reads and forwards early upstream responses (such as `401`/`413` returned before the request body finishes transmitting), and `upstream_req_fully_sent` guards ensure no upstream socket is ever returned to `IdlePool` (or upgraded via `101`) when request bytes remain unsent (`CVE-2022-22720`, `CVE-2024-24791`, `CVE-2025-31699`).
+
+### Added
+- **Strict-on-purpose specification ([`docs/NOT-SUPPORTED.md`](docs/NOT-SUPPORTED.md))**: Explicitly documents every legacy or RFC-permitted HTTP/1.1 feature `bloodbal` intentionally refuses, the exact HTTP status returned, and the CVE classes eliminated.
+- **Machine-readable CVE ledger & generated matrix ([`security/cve-index.json`](security/cve-index.json), [`security/CVE-MATRIX.md`](security/CVE-MATRIX.md))**: Tracks **26 HTTP/1.1 & reverse-proxy CVEs** (covering all 24 `wirelab` HTTP/1.1 CVEs plus `CVE-2019-20372` and `CVE-2022-24761`) with explicit `evidence_limits` and drift checks.
+- **Black-box CVE wire probe runner ([`conformance/runners/cve_probe.py`](conformance/runners/cve_probe.py))**: Runs **26 live raw-TCP CVE probes paired with 11 valid negative controls** (38 checks total, including split-TCP `\r` packet sends, 1.2 MiB early-`413` non-pooling verification, `200 OK` + `Upgrade` non-tunneling, Slowloris/keep-alive timeouts, and `X-Reproxy-File` Range checks) against the compiled binary in CI (`ci.yml`), releases (`release.yml`), and toolchain bumps (`blood-bump.yml`).
+- **Weekly HTTP/1.1 CVE watch ([`.github/workflows/cve-watch.yml`](.github/workflows/cve-watch.yml), [`scripts/cve_watch.py`](scripts/cve_watch.py))**: Scheduled SHA-pinned GitHub Action querying the NVD 2.0 API for new `CWE-444` / HTTP/1.1 CVEs not yet in `security/cve-index.json` and opening/updating a triage issue.
+
 ## [0.2.3] — 2026-12-25
 
 Availability & reliability patch release built and verified on **Blood `0.0.23`**.
