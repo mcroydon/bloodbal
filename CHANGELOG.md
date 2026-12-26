@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.3] — 2026-12-25
+
+Availability & reliability patch release built and verified on **Blood `0.0.23`**.
+
+### Security & Reliability
+- **Do not blame or eject healthy backends on client disconnect (`pkg/proxy`, `pkg/engine`)**: Added `UpstreamPool.release_cancel` and split `close_slot` / `close_slot_with_err` so downstream client aborts, `101` tunnel closes, and proxy shutdowns release `active_conns` cleanly without incrementing `consecutive_failures` or tripping passive backend ejection (preventing flaky or hostile clients from causing `503` storms on healthy upstreams). Genuine mid-body upstream faults (malformed chunks, premature upstream EOF, upstream `recv` failure) continue to call `release_err`. Caught live while dogfooding `bloodwrk` and covered by new unit + deterministic E2E regression tests.
+
+### Changed
+- **Native `bloodwrk` benchmark harness (`bench/bench_proxy.py`)**: Replaced the inline C load generator with native [`bloodwrk`](https://github.com/mcroydon/bloodwrk) and counted non-2xx responses alongside transport errors in the `Err` column.
+- **Lint hygiene (`app/main.blood`)**: Replaced `catch { _ => () }` with `?? 0u64` in `poke_wake` to keep workspace `blood lint` at zero findings.
+
 ## [0.2.2] — 2026-12-25
 
 Performance release built and verified on **Blood `0.0.23`** (~60% higher single-worker HTTP/1.1 keep-alive RPS, **3.7× faster** large-body proxy relay at **5.9 GB/s**, **10.5 GB/s** `sendfile` reproxy, and cross-platform multi-worker balancing).

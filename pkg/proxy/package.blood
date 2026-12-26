@@ -1,6 +1,6 @@
 Package {
     name: "proxy"
-    version: "0.2.2"
+    version: "0.2.3"
     caps: []
     test_caps: []
     deps: [

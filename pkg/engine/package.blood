@@ -1,6 +1,6 @@
 Package {
     name: "engine"
-    version: "0.2.2"
+    version: "0.2.3"
     caps: [.Clock, .Fs, .Net]
     test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
     deps: [
