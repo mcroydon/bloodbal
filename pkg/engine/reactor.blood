@@ -174,7 +174,7 @@ priv fn ConnSlot.empty() -> ConnSlot {
         reproxy_target: "",
         resp_keep_alive: false,
         resp_relay: .None,
-        resp_chunk_dec: h1.ChunkDecoder.new(h1.Limits.default()),
+        resp_chunk_dec: h1.ChunkDecoder.new_response(h1.Limits.default()),
         resp_any_bytes: false,
         resp_interim_count: 0u32,
         resp_status: 0u16,
@@ -1097,6 +1097,15 @@ priv fn handle_upstream_failure(
     }
 }
 
+/// Returns `true` only when every byte of the serialized upstream request (and any spooled body)
+/// has been written to the upstream socket. Never pool an upstream socket if request bytes remain unsent
+/// (guards CVE-2022-22720 / CVE-2024-24791 / CVE-2025-31699 early-response keep-alive desync).
+priv fn upstream_req_fully_sent(slot: ConnSlot) -> bool {
+    let utx_done = slot.u_tx_sent >= slot.u_tx.len()
+    let spool_done = !slot.req_spool.active || slot.req_spool.send_offset >= slot.req_spool.len
+    utx_done && spool_done
+}
+
 /// Flushes `u_tx` (and any disk-spooled body) to `upstream_fd`, advancing to `ReadRespHead` once complete.
 priv fn drive_send_upstream(
     mut eng: Engine,
@@ -1115,6 +1124,15 @@ priv fn drive_send_upstream(
             }
             .Blocked => return
             .Ended | .Failed => {
+                // Upstream may have sent an early final error response (e.g., 401/413) before closing.
+                let early = recv_some(eng.slots[s].upstream_fd, mut eng.slots[s].u_rx, IO_CHUNK_BYTES)
+                if early is .Moved { bytes: _ } {
+                    eng.slots[s].resp_any_bytes = true
+                    try_parse_response(mut eng, mut poll, s, now)
+                    if eng.slots[s].phase != .SendUpstream {
+                        return
+                    }
+                }
                 let err: proxy.UpstreamError = if eng.slots[s].reused_conn { .StaleConnection } else { .ConnectFailed }
                 handle_upstream_failure(mut eng, mut poll, s, err, now)
                 return
@@ -1132,6 +1150,14 @@ priv fn drive_send_upstream(
                 .Blocked => return
                 .Ended => break
                 .Failed => {
+                    let early = recv_some(eng.slots[s].upstream_fd, mut eng.slots[s].u_rx, IO_CHUNK_BYTES)
+                    if early is .Moved { bytes: _ } {
+                        eng.slots[s].resp_any_bytes = true
+                        try_parse_response(mut eng, mut poll, s, now)
+                        if eng.slots[s].phase != .SendUpstream {
+                            return
+                        }
+                    }
                     let err: proxy.UpstreamError = if eng.slots[s].reused_conn { .StaleConnection } else { .ConnectFailed }
                     handle_upstream_failure(mut eng, mut poll, s, err, now)
                     return
@@ -1715,8 +1741,11 @@ priv fn advance_resp_body(
     }
 
     if body_done {
-        // Never return an upstream socket to IdlePool if unread trailing bytes remain in u_rx (anti-desync).
-        let can_pool = eng.slots[s].resp_keep_alive && eng.slots[s].u_rx.is_empty()
+        // Never return an upstream socket to IdlePool if unread trailing bytes remain in u_rx
+        // or if the request body was not fully transmitted (anti-desync).
+        let can_pool = eng.slots[s].resp_keep_alive
+            && eng.slots[s].u_rx.is_empty()
+            && upstream_req_fully_sent(eng.slots[s])
         if eng.slots[s].c_tx.is_empty() {
             finish_exchange(mut eng, mut poll, s, can_pool, now)
         } else {
@@ -1838,7 +1867,10 @@ priv fn try_parse_response(
                     .File { mount_root, relative_path: _, full_path } => {
                         // Release/pool the app worker socket immediately — Perlbal's flagship win!
                         let no_extra = eng.slots[s].u_rx.len() == meta.head_len
-                        let can_pool = meta.keep_alive && no_extra && (meta.framing == .None || meta.framing == .ContentLength { len: 0u64 })
+                        let can_pool = meta.keep_alive
+                            && no_extra
+                            && upstream_req_fully_sent(eng.slots[s])
+                            && (meta.framing == .None || meta.framing == .ContentLength { len: 0u64 })
                         if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
                             let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
                             eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
@@ -1887,7 +1919,10 @@ priv fn try_parse_response(
                     }
                     .Url { host, port, path_and_query } => {
                         let no_extra = eng.slots[s].u_rx.len() == meta.head_len
-                        let can_pool = meta.keep_alive && no_extra && (meta.framing == .None || meta.framing == .ContentLength { len: 0u64 })
+                        let can_pool = meta.keep_alive
+                            && no_extra
+                            && upstream_req_fully_sent(eng.slots[s])
+                            && (meta.framing == .None || meta.framing == .ContentLength { len: 0u64 })
                         if !eng.slots[s].is_reproxy_url && same_gen && pidx < eng.pools.len() {
                             let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
                             eng.pools[pidx].release_ok(eng.slots[s].backend_idx, elapsed_ns / 1000u64)
@@ -1909,8 +1944,8 @@ priv fn try_parse_response(
 
             // 2. Blind `101 Switching Protocols` Upgrade splice (zero crypto!).
             if meta.is_upgrade {
-                if !eng.slots[s].req_has_upgrade {
-                    // Reject unsolicited upstream 101 Switching Protocols instead of forwarding it as keep-alive.
+                if !eng.slots[s].req_has_upgrade || !upstream_req_fully_sent(eng.slots[s]) {
+                    // Reject unsolicited or mid-body upstream 101 Switching Protocols instead of tunneling.
                     handle_upstream_failure(mut eng, mut poll, s, .BadResponse, now)
                     return
                 }
@@ -1963,7 +1998,7 @@ priv fn try_parse_response(
             eng.slots[s].resp_status = meta.status
             let client_keep_alive = eng.slots[s].req_keep_alive && !(meta.framing == .UntilEof)
             eng.slots[s].req_keep_alive = client_keep_alive
-            eng.slots[s].resp_keep_alive = meta.keep_alive
+            eng.slots[s].resp_keep_alive = meta.keep_alive && upstream_req_fully_sent(eng.slots[s])
 
             let emit_framing: h1.BodyFraming = match meta.framing {
                 .Chunked => .Chunked
@@ -1998,7 +2033,7 @@ priv fn try_parse_response(
                 .UntilEof => .UntilEof
             }
             if meta.framing == .Chunked {
-                eng.slots[s].resp_chunk_dec = h1.ChunkDecoder.new(eng.config.limits.h1)
+                eng.slots[s].resp_chunk_dec = h1.ChunkDecoder.new_response(eng.config.limits.h1)
             }
             consume_bytes(mut eng.slots[s].u_rx, meta.head_len)
             eng.slots[s].phase = .RelayRespBody
@@ -2314,8 +2349,35 @@ priv fn on_slot_event(
     }
 
     if phase == .SendUpstream {
+        if readable {
+            match recv_some(eng.slots[s].upstream_fd, mut eng.slots[s].u_rx, IO_CHUNK_BYTES) {
+                .Moved { bytes: _ } => {
+                    eng.slots[s].resp_any_bytes = true
+                    try_parse_response(mut eng, mut poll, s, now)
+                    if eng.slots[s].phase != .SendUpstream {
+                        sync_interests(mut eng, mut poll, s)
+                        return
+                    }
+                }
+                .Blocked => ()
+                .Ended | .Failed => {
+                    let err: proxy.UpstreamError = if eng.slots[s].reused_conn && !eng.slots[s].resp_any_bytes {
+                        .StaleConnection
+                    } else {
+                        .ConnectFailed
+                    }
+                    handle_upstream_failure(mut eng, mut poll, s, err, now)
+                    sync_interests(mut eng, mut poll, s)
+                    return
+                }
+            }
+        }
         if dead {
-            let err: proxy.UpstreamError = if eng.slots[s].reused_conn { .StaleConnection } else { .ConnectFailed }
+            let err: proxy.UpstreamError = if eng.slots[s].reused_conn && !eng.slots[s].resp_any_bytes {
+                .StaleConnection
+            } else {
+                .ConnectFailed
+            }
             handle_upstream_failure(mut eng, mut poll, s, err, now)
         } else if writable {
             drive_send_upstream(mut eng, mut poll, s, now)

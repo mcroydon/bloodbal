@@ -16,6 +16,10 @@ pub const DEFAULT_MAX_URI_BYTES: u64 = 8_192
 /// Default maximum length in bytes of a single chunk-ext section (RFC 9112 §7.1.1).
 pub const DEFAULT_MAX_CHUNK_EXT_BYTES: u64 = 1_024
 
+/// Default base budget for aggregate chunk framing bytes (size lines, CRLFs, trailers)
+/// above a small fraction (`payload / 8`) of decoded payload (guards CVE-2023-39326 / CVE-2024-22019).
+pub const DEFAULT_MAX_CHUNK_FRAMING_BYTES: u64 = 65_536
+
 /// Default maximum number of trailer fields in a chunked body.
 pub const DEFAULT_MAX_TRAILERS: u64 = 32
 
@@ -29,9 +33,13 @@ pub struct Limits {
     pub max_headers: u64 = DEFAULT_MAX_HEADERS
     pub max_uri_bytes: u64 = DEFAULT_MAX_URI_BYTES
     pub max_chunk_ext_bytes: u64 = DEFAULT_MAX_CHUNK_EXT_BYTES
+    pub max_chunk_framing_bytes: u64 = DEFAULT_MAX_CHUNK_FRAMING_BYTES
     pub max_trailers: u64 = DEFAULT_MAX_TRAILERS
     pub max_trailer_bytes: u64 = DEFAULT_MAX_TRAILER_BYTES
     pub allow_authority_form: bool = false
+    /// Whether RFC 9112 §7.1.1 chunk extensions (`;name=val`) are accepted.
+    /// Defaults to `false` for untrusted client requests (CVE-2025-55315 / CVE-2024-22019).
+    pub allow_chunk_extensions: bool = false
 }
 
 /// Returns the default strict RFC 9112 parser limits.
@@ -204,7 +212,9 @@ pub enum ParseErrorKind {
     UnsupportedExpectation
     InvalidChunkSize
     ChunkSizeOverflow
+    ChunkExtForbidden
     ChunkExtTooLarge
+    ChunkFramingTooLarge
     InvalidChunkTerminator
     TooManyTrailers
     TrailersTooLarge

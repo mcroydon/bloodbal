@@ -11,8 +11,7 @@ priv fn bytes_of(s: str) -> Vec<u8> {
     std.bytes.of_str(s)
 }
 
-priv fn decode_all_chunks(raw: [u8], step_size: u64, limits: Limits) -> Result<std.bytes.Bytes, ParseError> {
-    let dec = ChunkDecoder.new(limits)
+priv fn decode_all_chunks_with(mut dec: ChunkDecoder, raw: [u8], step_size: u64) -> Result<std.bytes.Bytes, ParseError> {
     let out = std.bytes.Bytes.new()
     let n = raw.len()
     let step = if step_size == 0 { 1u64 } else { step_size }
@@ -45,6 +44,16 @@ priv fn decode_all_chunks(raw: [u8], step_size: u64, limits: Limits) -> Result<s
             .Error { err } => break .Err(err)
         }
     }
+}
+
+priv fn decode_all_chunks(raw: [u8], step_size: u64, limits: Limits) -> Result<std.bytes.Bytes, ParseError> {
+    let dec = ChunkDecoder.new(limits)
+    decode_all_chunks_with(mut dec, raw, step_size)
+}
+
+priv fn decode_all_resp_chunks(raw: [u8], step_size: u64, limits: Limits) -> Result<std.bytes.Bytes, ParseError> {
+    let dec = ChunkDecoder.new_response(limits)
+    decode_all_chunks_with(mut dec, raw, step_size)
 }
 
 test "parse valid HTTP/1.1 GET request" {
@@ -183,16 +192,28 @@ test "parse response heads: 200 CL, 200 chunked, 200 EOF, 204/304/HEAD bodyless,
     }
 }
 
-test "chunked decoder handles multi-chunk, hex case, extensions, trailers, and 1-byte trickle" {
-    let wire = bytes_of("5;ext=1\r\nHello\r\n6 ;foo=\"bar\"\r\n World\r\n0\r\nX-Trailer: ok\r\n\r\n")
-    let decoded1 = decode_all_chunks(wire, 1, Limits.default())
+test "chunked decoder rejects request extensions (CVE-2025-55315) while response decoder allows bounded extensions" {
+    let wire_ext = bytes_of("5;ext=1\r\nHello\r\n6 ;foo=\"bar\"\r\n World\r\n0\r\nX-Trailer: ok\r\n\r\n")
+    // Request chunk decoder (strict default) MUST refuse chunk extensions.
+    assert match decode_all_chunks(wire_ext, 1024, Limits.default()) {
+        .Err(e) => e.kind == .ChunkExtForbidden && e.http_status() == 400u16
+        .Ok(_) => false
+    }
+    // Upstream response chunk decoder permits bounded valid extensions and trailers even at 1-byte trickle.
+    let decoded1 = decode_all_resp_chunks(wire_ext, 1, Limits.default())
     assert match decoded1 {
         .Ok(b) => (b.to_str() ?? "") == "Hello World"
         .Err(_) => false
     }
-    let decoded_all = decode_all_chunks(wire, 1024, Limits.default())
+    let decoded_all = decode_all_resp_chunks(wire_ext, 1024, Limits.default())
     assert match decoded_all {
         .Ok(b) => (b.to_str() ?? "") == "Hello World"
+        .Err(_) => false
+    }
+    // Plain request chunked body with hex case & trailers succeeds cleanly.
+    let wire_req = bytes_of("5\r\nHello\r\nA\r\n0123456789\r\n0\r\nX-Trailer: ok\r\n\r\n")
+    assert match decode_all_chunks(wire_req, 1, Limits.default()) {
+        .Ok(b) => (b.to_str() ?? "") == "Hello0123456789"
         .Err(_) => false
     }
 }

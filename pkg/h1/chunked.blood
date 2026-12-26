@@ -21,10 +21,46 @@ pub struct ChunkDecoder {
     pub phase: ChunkPhase
     pub limits: Limits
     pub total_decoded: u64
+    pub framing_bytes: u64
 }
 
+/// Creates a chunked decoder with the caller's `limits` (strict default: refuses request chunk extensions).
 pub fn ChunkDecoder.new(limits: Limits) -> ChunkDecoder {
-    ChunkDecoder { phase: .SizeLine, limits, total_decoded: 0 }
+    ChunkDecoder { phase: .SizeLine, limits, total_decoded: 0, framing_bytes: 0 }
+}
+
+/// Creates a chunked decoder for upstream HTTP/1.1 responses, permitting bounded valid chunk extensions
+/// while still enforcing `max_chunk_ext_bytes` and aggregate `max_chunk_framing_bytes`.
+pub fn ChunkDecoder.new_response(limits: Limits) -> ChunkDecoder {
+    let resp_limits = Limits {
+        max_head_bytes: limits.max_head_bytes,
+        max_headers: limits.max_headers,
+        max_uri_bytes: limits.max_uri_bytes,
+        max_chunk_ext_bytes: limits.max_chunk_ext_bytes,
+        max_chunk_framing_bytes: limits.max_chunk_framing_bytes,
+        max_trailers: limits.max_trailers,
+        max_trailer_bytes: limits.max_trailer_bytes,
+        allow_authority_form: limits.allow_authority_form,
+        allow_chunk_extensions: true,
+    }
+    ChunkDecoder { phase: .SizeLine, limits: resp_limits, total_decoded: 0, framing_bytes: 0 }
+}
+
+/// Charges `bytes` of chunk framing overhead against the aggregate budget
+/// (`max_chunk_framing_bytes + total_decoded / 8`), guarding against tiny-chunk / extension floods.
+priv fn ChunkDecoder.charge_framing(mut d: ChunkDecoder, bytes: u64) -> bool {
+    if d.framing_bytes <= std.u64.MAX - bytes {
+        d.framing_bytes = d.framing_bytes + bytes
+    } else {
+        d.framing_bytes = std.u64.MAX
+    }
+    let bonus = d.total_decoded / 8u64
+    let cap = if d.limits.max_chunk_framing_bytes <= std.u64.MAX - bonus {
+        d.limits.max_chunk_framing_bytes + bonus
+    } else {
+        std.u64.MAX
+    }
+    d.framing_bytes <= cap
 }
 
 pub fn ChunkDecoder.is_done(d: ChunkDecoder) -> bool {
@@ -81,8 +117,8 @@ priv fn scan_chunk_line(buf: [u8], max_len: u64, too_large: ParseErrorKind) -> L
 }
 
 /// Parses `chunk-size [ chunk-ext ]` (RFC 9112 §7.1.1).
-/// Strictly requires `1*HEXDIG`, optional `BWS ";" chunk-ext` (no CTL/NUL), and overflow-checked u64.
-priv fn parse_chunk_size_line(line: [u8], max_ext: u64) -> Result<u64, ParseError> {
+/// Strictly requires `1*HEXDIG`, optional `BWS ";" chunk-ext` (only when `allow_ext` is true), and overflow-checked u64.
+priv fn parse_chunk_size_line(line: [u8], max_ext: u64, allow_ext: bool) -> Result<u64, ParseError> {
     let n = line.len()
     if n == 0 {
         return .Err(ParseError.new(.InvalidChunkSize, 0))
@@ -112,6 +148,9 @@ priv fn parse_chunk_size_line(line: [u8], max_ext: u64) -> Result<u64, ParseErro
     }
     if semi >= n || line[semi] != ';' {
         return .Err(ParseError.new(.InvalidChunkSize, semi))
+    }
+    if !allow_ext {
+        return .Err(ParseError.new(.ChunkExtForbidden, semi))
     }
     let ext_len = n - semi
     if ext_len > max_ext {
@@ -186,7 +225,11 @@ pub fn ChunkDecoder.decode(mut d: ChunkDecoder, buf: [u8]) -> ChunkStep {
                     .Error { err }
                 }
                 .Found { line_end, next } => {
-                    match parse_chunk_size_line(buf[0..line_end], d.limits.max_chunk_ext_bytes) {
+                    if !d.charge_framing(next) {
+                        d.phase = .Failed
+                        return .Error { err: ParseError.new(.ChunkFramingTooLarge, 0) }
+                    }
+                    match parse_chunk_size_line(buf[0..line_end], d.limits.max_chunk_ext_bytes, d.limits.allow_chunk_extensions) {
                         .Err(err) => {
                             d.phase = .Failed
                             .Error { err }
@@ -234,9 +277,17 @@ pub fn ChunkDecoder.decode(mut d: ChunkDecoder, buf: [u8]) -> ChunkStep {
                     d.phase = .Failed
                     return .Error { err: ParseError.new(.InvalidChunkTerminator, 1) }
                 }
+                if !d.charge_framing(2u64) {
+                    d.phase = .Failed
+                    return .Error { err: ParseError.new(.ChunkFramingTooLarge, 0) }
+                }
                 d.phase = .SizeLine
                 .Progress { consumed: 2 }
             } else {
+                if !d.charge_framing(1u64) {
+                    d.phase = .Failed
+                    return .Error { err: ParseError.new(.ChunkFramingTooLarge, 0) }
+                }
                 d.phase = .DataLf
                 .Progress { consumed: 1 }
             }
@@ -248,6 +299,10 @@ pub fn ChunkDecoder.decode(mut d: ChunkDecoder, buf: [u8]) -> ChunkStep {
             if buf[0] != '\n' {
                 d.phase = .Failed
                 return .Error { err: ParseError.new(.InvalidChunkTerminator, 0) }
+            }
+            if !d.charge_framing(1u64) {
+                d.phase = .Failed
+                return .Error { err: ParseError.new(.ChunkFramingTooLarge, 0) }
             }
             d.phase = .SizeLine
             .Progress { consumed: 1 }
@@ -272,6 +327,10 @@ pub fn ChunkDecoder.decode(mut d: ChunkDecoder, buf: [u8]) -> ChunkStep {
                     .Error { err }
                 }
                 .Found { line_end, next } => {
+                    if !d.charge_framing(next) {
+                        d.phase = .Failed
+                        return .Error { err: ParseError.new(.ChunkFramingTooLarge, 0) }
+                    }
                     if line_end == 0 {
                         d.phase = .Done
                         return .Done { consumed: next }

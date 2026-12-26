@@ -365,10 +365,19 @@ pub fn is_valid_host_value(b: [u8]) -> bool {
         return is_valid_port_bytes(b[close + 2..n])
     }
     // Reg-name or IPv4 optionally followed by `:port`
+    // Reject empty labels (leading `.` or consecutive `..`), while still permitting
+    // a single trailing FQDN root dot such as `example.com.` (RFC 3986 §3.2.2).
+    if b[0] == '.' {
+        return false
+    }
     let colon = loop (i: u64 = 0) {
         if i >= n { break n }
-        if b[i] == ':' { break i }
-        if !is_host_reg_byte(b[i]) { return false }
+        let c = b[i]
+        if c == ':' { break i }
+        if !is_host_reg_byte(c) { return false }
+        if c == '.' && i > 0u64 && b[i - 1u64] == '.' {
+            return false
+        }
         continue(i + 1)
     }
     if colon == 0 {

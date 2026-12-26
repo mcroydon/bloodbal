@@ -265,6 +265,46 @@ test "RFC 9110 §10.1.1 Expect, RFC 9112 §6.1 HTTP/1.0 TE, and §3.2.2 absolute
     }
 }
 
+test "CVE regressions: chunk framing flood (CVE-2023-39326/2024-22019), empty Host labels, and 200+Upgrade (CVE-2024-23326)" {
+    let lim = Limits.default()
+
+    // 1. CVE-2023-39326 / CVE-2024-22019: tiny-chunk framing flood exceeds max_chunk_framing_bytes.
+    let tight = Limits { max_chunk_framing_bytes: 48u64 }
+    let flood = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 {
+        flood.push_str("1\r\na\r\n")
+    }
+    flood.push_str("0\r\n\r\n")
+    assert match decode_all_chunks(flood.view_of(), 64, tight) {
+        .Err(e) => e.kind == .ChunkFramingTooLarge && e.http_status() == 400u16
+        .Ok(_) => false
+    }
+
+    // 2. Empty Host labels (`.`, `..`, `.example.com`, `a..b`, `example.com..`) must be rejected,
+    //    while valid single trailing FQDN dot (`example.com.`, `example.com.:8080`) is accepted.
+    assert !is_valid_host_value(sec_bytes("."))
+    assert !is_valid_host_value(sec_bytes(".."))
+    assert !is_valid_host_value(sec_bytes(".example.com"))
+    assert !is_valid_host_value(sec_bytes("a..b"))
+    assert !is_valid_host_value(sec_bytes("example.com.."))
+    assert !is_valid_host_value(sec_bytes("a..b:8080"))
+    assert is_valid_host_value(sec_bytes("example.com."))
+    assert is_valid_host_value(sec_bytes("example.com.:8080"))
+
+    let bad_host_req = sec_bytes("GET / HTTP/1.1\r\nHost: a..b\r\n\r\n")
+    assert match parse_request_head(bad_host_req, lim) {
+        .Error { err } => err.kind == .InvalidHost && err.http_status() == 400u16
+        _ => false
+    }
+
+    // 3. CVE-2024-23326: 200 OK with Upgrade + Connection: upgrade must NEVER set is_upgrade.
+    let resp_200_up = sec_bytes("HTTP/1.1 200 OK\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 2\r\n\r\n")
+    assert match parse_response_head(resp_200_up, .Get, lim) {
+        .Complete { head } => head.status == 200u16 && !head.is_upgrade
+        _ => false
+    }
+}
+
 test "fuzz: arbitrary wire bytes never trap request, response, or chunk parsers" (seed: u64, mut random: std.Tape) {
     let _ = seed
     let len = random.pick(192)
