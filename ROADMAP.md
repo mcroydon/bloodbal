@@ -18,6 +18,7 @@
 - **Release binaries**: Automated GitHub Releases workflow attaching `macos-arm64` and `linux-x86_64` binaries and SHA256 checksums on `v*` tags.
 
 ## Planned (`v0.3.0+`)
+- **OpenTelemetry observability (`pkg/otel` — Backlog):** Optional OTLP trace & metric export with W3C `traceparent` propagation across ingress, upstream retries, reproxy hops, and active health checks.
 - **TLS 1.3 termination (`pkg/tls` — Backlog, ready for crypto audit):** Sans-IO non-blocking TLS 1.3 listener support using Blood's zero-FFI `pkg/tls` (`ServerHandshake`/`Session`, SNI SAN extraction, ALPN `http/1.1`, PEM key zeroization, `X-Forwarded-Proto: https`, and handshake DoS caps) once Blood's `std.crypto`/`pkg/tls` is audited.
 - **Real TCP peer IP (`ADR-0006`)**: Replace `LoopbackPeer` with real kernel peer addresses as soon as `std.sys.Net.peer_addr` lands in Blood's standard library.
 - **Linux `io_uring` transport option**: Evaluate an optional Linux `std.sys.Uring` reactor path alongside `std.sys.Poll`.
