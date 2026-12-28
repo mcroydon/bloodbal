@@ -23,6 +23,12 @@
 - **Chunked response trailer relay & upstream `100-continue` passthrough**: Optional forwarding of validated chunked response trailers and pass-through `Expect: 100-continue` for huge uploads.
 - **`pkg/http` convergence review (`ADR-0001`)**: Re-evaluate upstream `pkg/http` once Blood stabilizes toward 1.0 and crypto/TLS dependencies are optional or audited.
 
+## Blood Edge Workers Integration (`bloodbal` + `petard` + `bloodkey`)
+`bloodbal` is planned as the HTTP/1.1 ingress and routing layer for a lightweight, pure-Blood **Cloudflare Workers-style** platform running untrusted Blood/Wasm/Lua apps:
+- **Native `petard` worker upstream pools**: Route `Host:` / path-prefix rules and virtual port listeners directly to warm-snapshotted [`petard`](https://github.com/mcroydon/petard) hardware-isolated worker pools over Unix sockets or loopback, with per-worker timeouts and scale-to-zero dispatch.
+- **`bloodkey`-backed edge rate limiting & dynamic routes**: Optional RESP integration with [`bloodkey`](https://github.com/mcroydon/bloodkey) for distributed per-IP/per-route rate limits and live routing table updates.
+- **Sandboxed edge middleware hooks**: Optional pre-upstream request/response transforms executed inside sub-millisecond `petard` Lua/Wasm cells while keeping `bloodbal`'s core proxy fast path zero-alloc.
+
 ## Explicit Non-Goals
 - **No unaudited TLS/crypto**: `bloodbal` intentionally has zero `std.crypto` or `pkg/tls` dependencies until Blood's cryptography is formally audited ([ADR-0002](docs/decisions/ADR-0002-cleartext-only.md)). Terminate TLS at an audited edge proxy or run inside an encrypted mesh / Unix sockets.
 - **No HTTP response caching (RFC 9111)**: `bloodbal` is a reverse proxy, load balancer, and internal reproxy — not a caching CDN.
