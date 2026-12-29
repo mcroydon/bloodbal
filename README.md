@@ -3,7 +3,7 @@
 A strict, pure-Blood HTTP/1.1 reverse proxy and internal reproxy in the spirit of **Perlbal** and **Nginx**.
 
 - **RFC-driven:** Built directly against **RFC 9110** (HTTP Semantics) and **RFC 9112** (HTTP/1.1 Message Syntax & Routing).
-- **Zero crypto dependencies:** Intentionally cleartext HTTP/1.1 over TCP and Unix domain sockets, avoiding unaudited pre-alpha TLS/crypto libraries.
+- **Optional pure-Blood TLS 1.3 termination:** Zero-FFI, zero-`unsafe` non-blocking TLS 1.3 via Blood's `pkg/tls` (`--tls-cert`/`--tls-key` or `[tls]` in TOML, live `SIGHUP`/`POST /reload` cert reload, `X-Forwarded-Proto: https`, encrypted `X-Reproxy-File` `200`/`206`, and `101 Upgrade` tunneling) — while `pkg/h1` and `pkg/proxy` remain strictly `caps: []` with zero crypto dependencies.
 - **Transport-agnostic core:** Proxy brain (`pkg/proxy`) and RFC 9112 framing (`pkg/h1`) are pure sans-I/O packages (`caps: []`, zero `unsafe`) separated from the evented transport (`pkg/engine`) behind a narrow Blood `service` boundary.
 - **Zero-config CLI + TOML:** Run one-liners (`bloodbal --listen 127.0.0.1:8080 --upstream 127.0.0.1:3000`) or full TOML configs with live pool management.
 
@@ -28,14 +28,14 @@ A strict, pure-Blood HTTP/1.1 reverse proxy and internal reproxy in the spirit o
            [Backend App Workers / Storage]
 ```
 
-> **Security notice:** `bloodbal` does **not** terminate TLS or encrypt traffic on the wire. Never expose a cleartext listener directly to untrusted networks. See [SECURITY.md](SECURITY.md) for the full threat model and Blood pre-alpha caveats.
+> **Security notice:** Cleartext HTTP/1.1 listeners should only be exposed inside private networks or behind an external edge terminator; for direct HTTPS termination, enable `[tls]` / `--tls-cert` + `--tls-key` (Blood's pre-1.0 `pkg/tls` is pure-Blood TLS 1.3 and awaiting formal third-party crypto audit — see [SECURITY.md](SECURITY.md)).
 
 ## Workspace Layout
 
 - [`pkg/h1`](pkg/h1/) (`caps: []`) — Pure sans-I/O RFC 9112 / RFC 9110 HTTP/1.1 parser, chunked codec, hop-by-hop header hygiene, and serializer.
 - [`pkg/proxy`](pkg/proxy/) (`caps: []`) — Routing, CIDR ACLs, upstream pools & load balancing, health checks, Perlbal `X-Reproxy-URL` / `X-Reproxy-File`, HAProxy PROXY protocol v1/v2, and TOML config.
-- [`pkg/engine`](pkg/engine/) (`caps: [.Clock, .Fs, .Net]`) — Non-blocking single-poller (`std.sys.Poll`) dual-socket reactor, keep-alive pooling, active background HTTP/TCP health checks, slow-client upload disk spooling, `sendfile` reproxy, blind `Upgrade` splice, structured access logging, live `SIGHUP` / `POST /reload` hot-reload, and live loopback E2E + RFC 9112 conformance tests.
-- [`app`](app/) (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]`) — `bloodbal` CLI binary (zero-config mode + TOML config, `--workers N` cross-platform round-robin worker scaling, `--access-log`, `SIGHUP` hot-reload, graceful `SIGINT`/`SIGTERM` drain, and interactive `pkg/tui` `--top` live dashboard).
+- [`pkg/engine`](pkg/engine/) (`caps: [.Clock, .Fs, .Net, .Random]`) — Non-blocking single-poller (`std.sys.Poll`) dual-socket reactor with optional pure-Blood TLS 1.3 termination (`pkg/tls`), keep-alive pooling, active background HTTP/TCP health checks, slow-client upload disk spooling, `sendfile` / encrypted TLS reproxy, blind `Upgrade` splice, structured access logging, live `SIGHUP` / `POST /reload` hot-reload, and live loopback E2E + RFC 9112 + TLS 1.3 conformance tests.
+- [`app`](app/) (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`) — `bloodbal` CLI binary (zero-config mode + TOML config, `--tls-cert`/`--tls-key`, `--workers N` cross-platform round-robin worker scaling, `--access-log`, `SIGHUP` hot-reload, graceful `SIGINT`/`SIGTERM` drain, and interactive `pkg/tui` `--top` live dashboard).
 - [`docs/decisions`](docs/decisions/) — Architecture Decision Records (`ADR-0001` onward).
 - [`docs/rfc-matrix.md`](docs/rfc-matrix.md) — RFC 9110 / RFC 9112 requirement traceability matrix.
 - [`docs/NOT-SUPPORTED.md`](docs/NOT-SUPPORTED.md) — Explicit "strict on purpose" specification of refused HTTP/1.1 features and the CVE classes they eliminate.

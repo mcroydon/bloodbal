@@ -30,7 +30,7 @@ priv fn run_proxy_raw(
     toml_cfg: str,
     raw_listener: i32,
     stop: std.sync.Atomic<bool>,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
     let eng = try {
         let cfg = proxy.Config.from_toml(toml_cfg)?
         Engine.new(move cfg)?
@@ -470,7 +470,7 @@ priv fn run_proxy_with_admin_raw(
     raw_listener: i32,
     raw_admin: i32,
     stop: std.sync.Atomic<bool>,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
     let eng = try {
         let cfg = proxy.Config.from_toml(toml_cfg)?
         Engine.new(move cfg)?
@@ -563,7 +563,7 @@ priv fn run_proxy_with_reload_raw(
     raw_listener: i32,
     raw_admin: i32,
     cmd: std.sync.Atomic<u64>,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
     let eng = try {
         let cfg = proxy.Config.from_toml(initial_toml)?
         Engine.new(move cfg)?
@@ -909,7 +909,7 @@ test "end-to-end slow-client upload disk spooling streams large CL and chunked b
 priv fn run_reuseport_worker(
     toml_cfg: str,
     stop: std.sync.Atomic<bool>,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
     let eng = try {
         let cfg = proxy.Config.from_toml(toml_cfg)?
         Engine.new(move cfg)?
@@ -963,7 +963,7 @@ priv fn run_handoff_worker(
     raw_wake_r: i32,
     inbox: std.sync.Channel<i32>,
     stop: std.sync.Atomic<bool>,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
     let eng = try {
         let cfg = proxy.Config.from_toml(toml_cfg)?
         Engine.new(move cfg)?

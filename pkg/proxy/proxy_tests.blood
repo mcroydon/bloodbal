@@ -361,3 +361,20 @@ test "UpstreamPool.release_cancel decrements active_conns without incrementing f
         .None => false
     }
 }
+
+test "config parses [tls] section and rejects incomplete or unsafe TLS config" {
+    let valid_toml = "listen = \"127.0.0.1:8443\"\n[tls]\ncert = \"/etc/bloodbal/cert.pem\"\nkey = \"/etc/bloodbal/key.pem\"\nhandshake_timeout_ms = 3000\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:3000\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
+    let cfg = Config.from_toml(valid_toml)?
+    assert match cfg.tls {
+        .Some(tc) => tc.cert_path == "/etc/bloodbal/cert.pem" && tc.key_path == "/etc/bloodbal/key.pem" && tc.handshake_timeout_ms == 3000u64
+        .None => false
+    }
+
+    let missing_key = "listen = \"127.0.0.1:8443\"\n[tls]\ncert = \"/etc/bloodbal/cert.pem\"\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:3000\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
+    let r1: Result<Config, ConfigError> = try { .Ok(Config.from_toml(missing_key)?) } catch { e => .Err(e) }
+    assert r1 is .Err(_)
+
+    let tiny_timeout = "listen = \"127.0.0.1:8443\"\n[tls]\ncert = \"cert.pem\"\nkey = \"key.pem\"\nhandshake_timeout_ms = 10\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:3000\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
+    let r2: Result<Config, ConfigError> = try { .Ok(Config.from_toml(tiny_timeout)?) } catch { e => .Err(e) }
+    assert r2 is .Err(_)
+}

@@ -197,3 +197,26 @@ pub fn sendfile_step(sock_fd: i32, mut file: FileStream) -> IoStep needs { std.s
     let _ = std.os.into_raw(move s)
     step
 }
+
+/// Reads up to 64 KiB from `file` into `dst` (used when streaming `X-Reproxy-File` over TLS 1.3).
+pub fn read_file_chunk_into(mut file: FileStream, mut dst: std.bytes.Bytes) -> IoStep needs { std.sys.Fs } {
+    if file.remaining == 0u64 {
+        return .Ended
+    }
+    let chunk = if file.remaining < 65_536u64 { file.remaining } else { 65_536u64 }
+    let f = std.os.from_raw(file.fd)
+    let step: IoStep = try {
+        let n = std.sys.Fs.read_at(f, file.offset, chunk, mut dst)?
+        if n == 0u64 {
+            .Ended
+        } else {
+            file.offset = file.offset + n
+            file.remaining = file.remaining - n
+            .Moved { bytes: n }
+        }
+    } catch {
+        err => step_of_io_err(err)
+    }
+    let _ = std.os.into_raw(move f)
+    step
+}

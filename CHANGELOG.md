@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-29
+
+Built and verified on **Blood `0.0.26`**.
+
+### Added
+- **Native Pure-Blood TLS 1.3 Termination (`pkg/engine/tls.blood`, `pkg/engine/reactor.blood`):**
+  - Zero-FFI, zero-`unsafe` non-blocking TLS 1.3 termination inside `Engine`'s `std.sys.Poll` reactor using Blood's `pkg/tls` (`ServerHandshake`/`Session`, X.509 SAN DNS extraction, ALPN `["http/1.1"]`, PEM private-key buffer zeroization, and bounded per-wake record decryption / wire buffer caps).
+  - Pure `pkg/h1` and `pkg/proxy` remain `caps: []` with zero crypto/TLS dependencies (`proxy.TlsConfig` added as pure config data).
+  - Supports `[tls]` TOML configuration (`cert`, `key`, `handshake_timeout_ms`), top-level `tls_cert`/`tls_key`, and CLI flags (`--tls-cert`, `--tls-key`) across both single-worker and multi-worker (`--workers N`) modes, plus live cert hot-reload via `SIGHUP` / `POST /reload`.
+  - Automatically sets `X-Forwarded-Proto: https` and RFC 7239 `Forwarded: ...;proto=https` on TLS connections, supports HAProxy PROXY protocol v1/v2 → TLS handoff, encrypts `X-Reproxy-File` (`200`/`206`) multi-record streams, and splices `101 Switching Protocols` (`wss://` ↔ `ws://`) tunnels over TLS 1.3.
+  - Exposes `tls_enabled`, `tls_handshakes_completed`, and `tls_handshakes_failed` on `/status` and Prometheus `/metrics`.
+  - Added black-box TLS 1.3 conformance suite (`conformance/runners/tls_probe.py`, portable across Linux OpenSSL 3/4 and macOS LibreSSL 3.3.6) wired into CI.
+
 ## [0.3.2] — 2026-12-28
 
 Built and verified on **Blood `0.0.26`**.

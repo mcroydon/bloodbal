@@ -1,14 +1,14 @@
 Package {
     name: "bloodbal"
-    version: "0.3.2"
+    version: "0.4.0"
     entry: "bloodbal.main"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "h1" }
         Dep { name: "proxy" }
-        Dep { name: "engine", caps: [.Clock, .Fs, .Net] }
+        Dep { name: "engine", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }

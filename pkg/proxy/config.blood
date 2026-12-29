@@ -116,11 +116,20 @@ pub struct LimitsConfig {
     pub upstream_header_timeout_ms: u64 = 30_000u64
 }
 
+/// Native pure-Blood TLS 1.3 termination settings (`[tls]` in TOML or `--tls-cert`/`--tls-key`).
+@derive(Eq, Show)
+pub struct TlsConfig {
+    pub cert_path: str
+    pub key_path: str
+    pub handshake_timeout_ms: u64 = 5_000u64
+}
+
 /// Top-level `bloodbal` configuration (constructed via TOML or zero-config CLI flags).
 @derive(Eq, Show)
 pub struct Config {
     pub listen: ListenAddr
     pub admin: Option<ListenAddr> = .None
+    pub tls: Option<TlsConfig> = .None
     pub allow_non_loopback: bool = false
     pub pseudonym: str = "bloodbal"
     pub access_log: AccessLogFormat = .None
@@ -421,6 +430,18 @@ pub fn Config.validate(config: Config) fails { ConfigError } {
     {
         fail ConfigError.new("invalid limits.spool_dir: ${config.limits.spool_dir}")
     }
+
+    if config.tls is .Some(tc) {
+        if tc.cert_path.is_empty() || !h1.is_valid_header_value_str(tc.cert_path) {
+            fail ConfigError.new("tls.cert must be a non-empty valid file path")
+        }
+        if tc.key_path.is_empty() || !h1.is_valid_header_value_str(tc.key_path) {
+            fail ConfigError.new("tls.key must be a non-empty valid file path")
+        }
+        if tc.handshake_timeout_ms < 100u64 {
+            fail ConfigError.new("tls.handshake_timeout_ms must be >= 100")
+        }
+    }
 }
 
 /// Helper: extracts an array of strings from a TOML table key (returns empty Vec when absent).
@@ -618,9 +639,30 @@ pub fn Config.from_toml(text: str) -> Config fails { ConfigError } {
         LimitsConfig {}
     }
 
+    // Parse optional [tls] section (or top-level tls_cert / tls_key)
+    let tls_cfg: Option<TlsConfig> = if doc.get_table("tls") is .Some(tt) {
+        let cert_p = tt.get_str("cert") ?? (tt.get_str("cert_path") ?? "")
+        let key_p = tt.get_str("key") ?? (tt.get_str("key_path") ?? "")
+        let hs_ms = toml_u64_or(tt, "handshake_timeout_ms", 5_000u64)?
+        if cert_p.is_empty() && key_p.is_empty() {
+            .None
+        } else {
+            .Some(TlsConfig { cert_path: move cert_p, key_path: move key_p, handshake_timeout_ms: hs_ms })
+        }
+    } else {
+        let cert_p = doc.get_str("tls_cert") ?? ""
+        let key_p = doc.get_str("tls_key") ?? ""
+        if cert_p.is_empty() && key_p.is_empty() {
+            .None
+        } else {
+            .Some(TlsConfig { cert_path: move cert_p, key_path: move key_p, handshake_timeout_ms: 5_000u64 })
+        }
+    }
+
     let cfg = Config {
         listen: move listen,
         admin: move admin,
+        tls: move tls_cfg,
         allow_non_loopback,
         pseudonym: move pseudonym,
         access_log,

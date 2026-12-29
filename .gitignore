@@ -1,5 +1,7 @@
 .blood/
 target/
+__pycache__/
+*.pyc
 *.o
 *.out
 .DS_Store
