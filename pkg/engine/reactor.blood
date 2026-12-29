@@ -228,6 +228,10 @@ pub struct Engine {
     priv active_conns: u32
     priv admin_conns: u32
     priv otel: OtelRuntime
+    priv rl_rps: u64
+    priv rl_burst: u64
+    priv rl_tokens_milli: u64
+    priv rl_last_ms: u64
 }
 
 /// Compiles an `Engine` from a validated `proxy.Config`.
@@ -269,6 +273,10 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
         active_conns: 0u32,
         admin_conns: 0u32,
         otel: otel_disabled(),
+        rl_rps: 0u64,
+        rl_burst: 0u64,
+        rl_tokens_milli: 0u64,
+        rl_last_ms: 0u64,
     }
 }
 
@@ -278,8 +286,17 @@ pub fn Engine.configure_otel(mut eng: Engine, endpoint: str, service_name: str) 
         endpoint: endpoint.clone(),
         service_name: service_name.clone(),
         default_service: "bloodbal",
-        version: "0.4.1",
+        version: VERSION,
     })
+}
+
+/// Configures zero-allocation integer token-bucket edge rate limiting (`rps == 0` disables).
+pub fn Engine.configure_rate_limit(mut eng: Engine, rps: u64, burst: u64) {
+    eng.rl_rps = rps
+    let eff_burst = if burst > 0u64 { burst } else { rps }
+    eng.rl_burst = eff_burst
+    eng.rl_tokens_milli = eff_burst * 1000u64
+    eng.rl_last_ms = 0u64
 }
 
 /// Hot-reloads routing, pools, peer ACLs, reproxy policy, and limits without dropping active connections.
@@ -818,6 +835,51 @@ priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRu
     eng.stats.requests_failed = eng.stats.requests_failed + 1u64
     eng.slots[s].c_tx.clear()
     h1.write_error_response(mut eng.slots[s].c_tx, status, body, true)
+    eng.slots[s].phase = .FlushAndClose
+    eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
+    let _ = client_flush(mut eng, mut tls_rt, s)
+    if !client_has_pending_tx(eng, s) {
+        close_slot(mut eng, mut poll, mut tls_rt, s, now)
+    }
+}
+
+/// O(1) integer millitoken token-bucket check (zero allocation, zero float drift).
+priv fn try_consume_rate_limit(mut eng: Engine, now: u64) -> bool {
+    if eng.rl_rps == 0u64 { return true }
+    let max_milli = eng.rl_burst * 1000u64
+    if eng.rl_last_ms == 0u64 {
+        eng.rl_last_ms = now
+        eng.rl_tokens_milli = max_milli
+    } else if now > eng.rl_last_ms {
+        let dt = now - eng.rl_last_ms
+        eng.rl_last_ms = now
+        let add = if dt > 60_000u64 { max_milli } else { dt * eng.rl_rps }
+        let next_t = eng.rl_tokens_milli + add
+        eng.rl_tokens_milli = if next_t > max_milli { max_milli } else { next_t }
+    }
+    if eng.rl_tokens_milli >= 1000u64 {
+        eng.rl_tokens_milli = eng.rl_tokens_milli - 1000u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Sends RFC 6585 `429 Too Many Requests` with `Retry-After` and `X-RateLimit-*` headers.
+priv fn fail_rate_limited(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, s: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let body = "rate limit exceeded\n"
+    emit_access_log(mut eng, s, 429u16, body.len())
+    release_slot_spool(mut eng, s)
+    release_slot_resources(mut eng, mut poll, s, false, now)
+    eng.stats.requests_failed = eng.stats.requests_failed + 1u64
+    eng.stats.requests_rate_limited = eng.stats.requests_rate_limited + 1u64
+    eng.slots[s].c_tx.clear()
+    eng.slots[s].c_tx.push_str("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nX-RateLimit-Limit: ")
+    eng.slots[s].c_tx.push_u64(eng.rl_burst)
+    eng.slots[s].c_tx.push_str("\r\nX-RateLimit-Remaining: 0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ")
+    eng.slots[s].c_tx.push_u64(body.len())
+    eng.slots[s].c_tx.push_str("\r\nConnection: close\r\n\r\n")
+    eng.slots[s].c_tx.push_str(body)
     eng.slots[s].phase = .FlushAndClose
     eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
     let _ = client_flush(mut eng, mut tls_rt, s)
@@ -1530,6 +1592,12 @@ priv fn try_parse_request(
                     fail_client(mut eng, mut poll, mut tls_rt, s, 400u16, "invalid request target\n", now)
                     return
                 }
+            }
+
+            // Optional zero-alloc edge token-bucket rate limiter (`--rate-limit-rps`).
+            if eng.rl_rps > 0u64 && !try_consume_rate_limit(mut eng, now) {
+                fail_rate_limited(mut eng, mut poll, mut tls_rt, s, now)
+                return
             }
 
             // Reject fixed Content-Length exceeding max_body_bytes immediately.

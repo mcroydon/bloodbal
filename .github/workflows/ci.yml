@@ -70,3 +70,6 @@ jobs:
 
       - name: Run OpenTelemetry W3C traceparent and OTLP/HTTP export probes
         run: python3 conformance/runners/otel_probe.py ./target/bloodbal
+
+      - name: Run Edge Rate Limiting (429 + Retry-After + refill) probes
+        run: python3 conformance/runners/ratelimit_probe.py ./target/bloodbal

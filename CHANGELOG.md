@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.2] — 2026-12-29
+
+### Added
+- **Zero-Allocation Edge Token-Bucket Rate Limiting (`pkg/engine/reactor.blood`, `app/main.blood`):**
+  - Added `--rate-limit-rps` and `--rate-limit-burst` CLI flags (zero overhead when disabled; integer millitoken refill with zero float drift) rejecting excess traffic at the edge with RFC 6585 `429 Too Many Requests`, `Retry-After: 1`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining: 0`.
+  - Exposed `requests_rate_limited` on `/status` and `bloodbal_requests_rate_limited_total` on Prometheus `/metrics`.
+  - Added `conformance/runners/ratelimit_probe.py` wired into `.github/workflows/ci.yml`.
+
+## [0.4.1] — 2026-12-29
+
+### Added
+- **Pure-Blood OpenTelemetry (`pkg/engine/otel.blood`):** W3C `traceparent` extraction, child-span upstream propagation on both fast and general proxy paths, OTLP/HTTP JSON export (`OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME`), and `conformance/runners/otel_probe.py` in CI.
+
 ## [0.4.0] — 2026-12-29
 
 Built and verified on **Blood `0.0.26`**.

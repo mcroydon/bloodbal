@@ -6,7 +6,7 @@
 namespace engine
 
 /// Engine package version.
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.4.2"
 
 /// Runtime counters returned when an `Engine` finishes serving.
 @derive(Eq, Show)
@@ -26,6 +26,7 @@ pub struct Stats {
     pub req_bodies_spooled: u64 = 0u64
     pub tls_handshakes_completed: u64 = 0u64
     pub tls_handshakes_failed: u64 = 0u64
+    pub requests_rate_limited: u64 = 0u64
 }
 
 /// Standalone pure-HTTP/1.1 `proxy.TransportMeta` layer (ADR-0001).

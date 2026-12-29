@@ -24,6 +24,10 @@ pub struct Args {
     tls_cert: str,
     @cli.Command(help: "TLS 1.3 PKCS#8 PEM private key path (enables HTTPS termination)", default: "")
     tls_key: str,
+    @cli.Command(help: "Optional global edge rate limit in requests/sec (0 = unlimited)", default: "0")
+    rate_limit_rps: u64,
+    @cli.Command(help: "Optional token-bucket burst capacity (defaults to --rate-limit-rps)", default: "0")
+    rate_limit_burst: u64,
     @cli.Command(help: "Validate configuration and exit", default: "false")
     check_config: bool,
     @cli.Command(help: "Launch interactive pkg/tui live dashboard against --admin", default: "false")
@@ -120,6 +124,8 @@ priv struct WorkerConfig {
     tls_key_str: str
     otel_endpoint: str
     otel_service: str
+    rate_limit_rps: u64
+    rate_limit_burst: u64
     allow_non_loopback: bool
     drain_ms: u64
 }
@@ -146,6 +152,8 @@ priv fn run_worker(
         access_log: wcfg.access_log_str.clone(),
         tls_cert: wcfg.tls_cert_str.clone(),
         tls_key: wcfg.tls_key_str.clone(),
+        rate_limit_rps: wcfg.rate_limit_rps,
+        rate_limit_burst: wcfg.rate_limit_burst,
         check_config: false,
         top: false,
     }
@@ -159,6 +167,16 @@ priv fn run_worker(
         cfg.limits.max_connections = if per_worker > 0u32 { per_worker } else { 1u32 }
         let e_new = engine.Engine.new(move cfg)?
         e_new.configure_otel(wcfg.otel_endpoint, wcfg.otel_service)
+        if wcfg.rate_limit_rps > 0u64 {
+            let nw64 = n_workers.to_u64()
+            let per_rps = (wcfg.rate_limit_rps + nw64 - 1u64) / nw64
+            let per_burst = if wcfg.rate_limit_burst > 0u64 {
+                (wcfg.rate_limit_burst + nw64 - 1u64) / nw64
+            } else {
+                per_rps
+            }
+            e_new.configure_rate_limit(per_rps, per_burst)
+        }
         e_new
     } catch {
         proxy.ConfigError { message } => {
@@ -352,6 +370,8 @@ pub fn main() -> u8 needs {
                 tls_key_str: parsed.tls_key.clone(),
                 otel_endpoint: otel_ep,
                 otel_service: otel_svc,
+                rate_limit_rps: parsed.rate_limit_rps,
+                rate_limit_burst: parsed.rate_limit_burst,
                 allow_non_loopback: allow_nl,
                 drain_ms,
             }
@@ -444,6 +464,7 @@ pub fn main() -> u8 needs {
                             agg.req_bodies_spooled = agg.req_bodies_spooled + ws.req_bodies_spooled
                             agg.tls_handshakes_completed = agg.tls_handshakes_completed + ws.tls_handshakes_completed
                             agg.tls_handshakes_failed = agg.tls_handshakes_failed + ws.tls_handshakes_failed
+                            agg.requests_rate_limited = agg.requests_rate_limited + ws.requests_rate_limited
                         }
                     }
                     for wi in 0u64..nw_u64 {
@@ -475,6 +496,9 @@ pub fn main() -> u8 needs {
             .None => "bloodbal"
         }
         eng.configure_otel(otel_ep_s, otel_svc_s)
+        if parsed.rate_limit_rps > 0u64 {
+            eng.configure_rate_limit(parsed.rate_limit_rps, parsed.rate_limit_burst)
+        }
         std.sys.Stdio.eprintln("$summary")
         let admin_reload = std.sync.Atomic.new(0u64)
         let seen_admin_reload = 0u64

@@ -20,8 +20,11 @@
 ## Shipped (`v0.4.0`)
 - **Native Pure-Blood TLS 1.3 termination (`pkg/engine/tls.blood`)**: Optional zero-FFI non-blocking TLS 1.3 listener support using Blood's `pkg/tls` (`ServerHandshake`/`Session`, SNI SAN extraction, ALPN `http/1.1`, PEM key zeroization, `X-Forwarded-Proto: https` / `Forwarded: ...;proto=https`, encrypted `X-Reproxy-File` `200`/`206` streaming, `101 Upgrade` tunneling, handshake timeout DoS caps, live `SIGHUP`/`POST /reload` cert reload, and `/status` + `/metrics` TLS counters), while keeping `pkg/h1` and `pkg/proxy` strictly `caps: []` with zero crypto dependencies.
 
-## Planned (`v0.5.0+`)
-- **OpenTelemetry observability (`pkg/otel` — Backlog):** Optional OTLP trace & metric export with W3C `traceparent` propagation across ingress, upstream retries, reproxy hops, and active health checks.
+## Shipped (`v0.4.1` – `v0.4.2`)
+- **OpenTelemetry observability (`v0.4.1`, `pkg/engine/otel.blood`)**: Pure-Blood `pkg/otel` W3C `traceparent` extraction, child-span upstream propagation on both fast and general proxy paths, OTLP/HTTP JSON export (`OTEL_EXPORTER_OTLP_ENDPOINT`), and `conformance/runners/otel_probe.py` in CI.
+- **Edge rate limiting (`v0.4.2`, `pkg/engine/reactor.blood`)**: Zero-allocation O(1) integer millitoken token-bucket rate limiter (`--rate-limit-rps` / `--rate-limit-burst`, `429 Too Many Requests` + `Retry-After` + `X-RateLimit-*`, `bloodbal_requests_rate_limited_total` Prometheus metric, and `conformance/runners/ratelimit_probe.py` in CI).
+
+## Planned (`v0.4.3+`)
 - **Real TCP peer IP (`ADR-0006`)**: Replace `LoopbackPeer` with real kernel peer addresses as soon as `std.sys.Net.peer_addr` lands in Blood's standard library.
 - **Linux `io_uring` transport option**: Evaluate an optional Linux `std.sys.Uring` reactor path alongside `std.sys.Poll`.
 - **Chunked response trailer relay & upstream `100-continue` passthrough**: Optional forwarding of validated chunked response trailers and pass-through `Expect: 100-continue` for huge uploads.
