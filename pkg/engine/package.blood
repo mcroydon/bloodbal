@@ -1,11 +1,12 @@
 Package {
     name: "engine"
-    version: "0.4.0"
-    caps: [.Clock, .Fs, .Net, .Random]
+    version: "0.4.1"
+    caps: [.Clock, .Env, .Fs, .Net, .Random]
     test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "h1" }
         Dep { name: "proxy" }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
     ]
 }

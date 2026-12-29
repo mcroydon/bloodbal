@@ -118,6 +118,8 @@ priv struct WorkerConfig {
     access_log_str: str
     tls_cert_str: str
     tls_key_str: str
+    otel_endpoint: str
+    otel_service: str
     allow_non_loopback: bool
     drain_ms: u64
 }
@@ -155,7 +157,9 @@ priv fn run_worker(
         // Divide global max_connections across workers so --workers N honors the configured connection budget.
         let per_worker = (cfg.limits.max_connections + n_workers - 1u32) / n_workers
         cfg.limits.max_connections = if per_worker > 0u32 { per_worker } else { 1u32 }
-        engine.Engine.new(move cfg)?
+        let e_new = engine.Engine.new(move cfg)?
+        e_new.configure_otel(wcfg.otel_endpoint, wcfg.otel_service)
+        e_new
     } catch {
         proxy.ConfigError { message } => {
             close_raw_sock(raw_wake_r)
@@ -330,6 +334,14 @@ pub fn main() -> u8 needs {
                 woken.push(false)
             }
 
+            let otel_ep = match std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+                .Some(v) => v
+                .None => ""
+            }
+            let otel_svc = match std.sys.Env.var("OTEL_SERVICE_NAME") {
+                .Some(v) => v
+                .None => "bloodbal"
+            }
             let wcfg = WorkerConfig {
                 config_path: cfg_p.clone(),
                 listen_str: lis_p,
@@ -338,6 +350,8 @@ pub fn main() -> u8 needs {
                 access_log_str: log_p,
                 tls_cert_str: parsed.tls_cert.clone(),
                 tls_key_str: parsed.tls_key.clone(),
+                otel_endpoint: otel_ep,
+                otel_service: otel_svc,
                 allow_non_loopback: allow_nl,
                 drain_ms,
             }
@@ -452,6 +466,15 @@ pub fn main() -> u8 needs {
             return 0
         }
 
+        let otel_ep_s = match std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+            .Some(v) => v
+            .None => ""
+        }
+        let otel_svc_s = match std.sys.Env.var("OTEL_SERVICE_NAME") {
+            .Some(v) => v
+            .None => "bloodbal"
+        }
+        eng.configure_otel(otel_ep_s, otel_svc_s)
         std.sys.Stdio.eprintln("$summary")
         let admin_reload = std.sync.Atomic.new(0u64)
         let seen_admin_reload = 0u64

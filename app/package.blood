@@ -1,6 +1,6 @@
 Package {
     name: "bloodbal"
-    version: "0.4.0"
+    version: "0.4.1"
     entry: "bloodbal.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -8,7 +8,7 @@ Package {
     deps: [
         Dep { name: "h1" }
         Dep { name: "proxy" }
-        Dep { name: "engine", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "engine", caps: [.Clock, .Env, .Fs, .Net, .Random] }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }

@@ -67,3 +67,6 @@ jobs:
 
       - name: Run native TLS 1.3 termination conformance probes
         run: python3 conformance/runners/tls_probe.py ./target/bloodbal
+
+      - name: Run OpenTelemetry W3C traceparent and OTLP/HTTP export probes
+        run: python3 conformance/runners/otel_probe.py ./target/bloodbal

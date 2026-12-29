@@ -129,6 +129,7 @@ priv struct ConnSlot {
     // Tunnel EOF tracking
     client_eof: bool
     upstream_eof: bool
+    active_span: Option<otel.Span>
 }
 
 priv fn ConnSlot.empty() -> ConnSlot {
@@ -190,6 +191,7 @@ priv fn ConnSlot.empty() -> ConnSlot {
         reproxy_kind: "",
         client_eof: false,
         upstream_eof: false,
+        active_span: .None,
     }
 }
 
@@ -225,6 +227,7 @@ pub struct Engine {
     priv tick_ns: u64
     priv active_conns: u32
     priv admin_conns: u32
+    priv otel: OtelRuntime
 }
 
 /// Compiles an `Engine` from a validated `proxy.Config`.
@@ -265,7 +268,18 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
         tick_ns: 0u64,
         active_conns: 0u32,
         admin_conns: 0u32,
+        otel: otel_disabled(),
     }
+}
+
+/// Configures OpenTelemetry W3C `traceparent` propagation and OTLP/HTTP JSON span export.
+pub fn Engine.configure_otel(mut eng: Engine, endpoint: str, service_name: str) needs { std.sys.Random } {
+    eng.otel = otel_from_config(OtelInitConfig {
+        endpoint: endpoint.clone(),
+        service_name: service_name.clone(),
+        default_service: "bloodbal",
+        version: "0.4.1",
+    })
 }
 
 /// Hot-reloads routing, pools, peer ACLs, reproxy policy, and limits without dropping active connections.
@@ -1549,12 +1563,36 @@ priv fn try_parse_request(
                     ""
                 }
                 let rw = proxy.TargetRewrite { pq_span, path_end, strip_prefix, prefix_len, is_asterisk }
-                if want_log {
-                    eng.slots[s].req_method_str = std.bytes.to_str(meta.method_span.slice(wire)) ?? "GET"
+                let method_s = if want_log || eng.otel.enabled { std.bytes.to_str(meta.method_span.slice(wire)) ?? "GET" } else { "" }
+                let target_s = if want_log || eng.otel.enabled {
                     let tbuf = std.bytes.Bytes.with_capacity(pq_span.len() + 1u64)
                     proxy.write_rewritten_target(mut tbuf, target_bytes, rw)
-                    eng.slots[s].req_target = tbuf.to_str() ?? "/"
-                    eng.slots[s].req_host = std.bytes.to_str(host_bytes) ?? ""
+                    tbuf.to_str() ?? "/"
+                } else {
+                    ""
+                }
+                let host_s = if want_log || eng.otel.enabled { std.bytes.to_str(host_bytes) ?? "" } else { "" }
+                if want_log {
+                    eng.slots[s].req_method_str = method_s.clone()
+                    eng.slots[s].req_target = target_s.clone()
+                    eng.slots[s].req_host = host_s.clone()
+                }
+                let child_tp = ""
+                if eng.otel.enabled {
+                    let in_tp = ""
+                    let in_ts = ""
+                    for hi in 0u64..eng.scratch_headers.len() {
+                        let hh = eng.scratch_headers[hi]
+                        let hnb = hh.name.slice(wire)
+                        if h1.eq_ignore_ascii_case_str(hnb, "traceparent") {
+                            in_tp = std.bytes.to_str(hh.value.slice(wire)) ?? ""
+                        } else if h1.eq_ignore_ascii_case_str(hnb, "tracestate") {
+                            in_ts = std.bytes.to_str(hh.value.slice(wire)) ?? ""
+                        }
+                    }
+                    let (sp_opt, tp_out) = otel_start_request(mut eng.otel, method_s, target_s, host_s, eng.slots[s].is_tls, in_tp, in_ts)
+                    eng.slots[s].active_span = move sp_opt
+                    child_tp = move tp_out
                 }
 
                 let utx = std.mem.replace(mut eng.slots[s].u_tx, std.bytes.Bytes.new())
@@ -1567,12 +1605,18 @@ priv fn try_parse_request(
                 for i in 0u64..eng.scratch_headers.len() {
                     let h = eng.scratch_headers[i]
                     let n_b = h.name.slice(wire)
-                    if !h1.should_strip_header(eng.scratch_headers, wire, n_b, fwd_opts) {
+                    let skip_tp = !child_tp.is_empty() && h1.eq_ignore_ascii_case_str(n_b, "traceparent")
+                    if !skip_tp && !h1.should_strip_header(eng.scratch_headers, wire, n_b, fwd_opts) {
                         utx.push_bytes(n_b)
                         utx.push_str(": ")
                         utx.push_bytes(h.value.slice(wire))
                         utx.push_str("\r\n")
                     }
+                }
+                if !child_tp.is_empty() {
+                    utx.push_str("traceparent: ")
+                    utx.push_str(child_tp)
+                    utx.push_str("\r\n")
                 }
                 if !eng.slots[s].peer_ip_str.is_empty() {
                     let proto_s = if eng.slots[s].is_tls { "https" } else { "http" }
@@ -1608,23 +1652,51 @@ priv fn try_parse_request(
             }
 
             // General path: requests with bodies, Upgrade, HTTP/1.0 without Host, or Max-Forwards.
+            let host_str = std.bytes.to_str(host_bytes) ?? ""
+            let method_str = std.bytes.to_str(meta.method_span.slice(wire)) ?? "GET"
+            let tbuf = std.bytes.Bytes.with_capacity(pq_span.len() + 1u64)
+            let rw = proxy.TargetRewrite { pq_span, path_end, strip_prefix, prefix_len, is_asterisk }
+            proxy.write_rewritten_target(mut tbuf, target_bytes, rw)
+            let rewritten = tbuf.to_str() ?? "/"
+
+            let child_tp_g = ""
+            if eng.otel.enabled {
+                let in_tp = ""
+                let in_ts = ""
+                for hi in 0u64..eng.scratch_headers.len() {
+                    let hh = eng.scratch_headers[hi]
+                    let hnb = hh.name.slice(wire)
+                    if h1.eq_ignore_ascii_case_str(hnb, "traceparent") {
+                        in_tp = std.bytes.to_str(hh.value.slice(wire)) ?? ""
+                    } else if h1.eq_ignore_ascii_case_str(hnb, "tracestate") {
+                        in_ts = std.bytes.to_str(hh.value.slice(wire)) ?? ""
+                    }
+                }
+                let (sp_opt, tp_out) = otel_start_request(mut eng.otel, method_str, rewritten, host_str, eng.slots[s].is_tls, in_tp, in_ts)
+                eng.slots[s].active_span = move sp_opt
+                child_tp_g = move tp_out
+            }
+
             let fwd: Vec<h1.OwnedHeader> = []
             for i in 0u64..eng.scratch_headers.len() {
                 let h = eng.scratch_headers[i]
                 let n_b = h.name.slice(wire)
                 let skip_mf = next_max_forwards is .Some(_) && h1.eq_ignore_ascii_case_str(n_b, "max-forwards")
-                if !skip_mf && !h1.should_strip_header(eng.scratch_headers, wire, n_b, fwd_opts) {
+                let skip_tp = !child_tp_g.is_empty() && h1.eq_ignore_ascii_case_str(n_b, "traceparent")
+                if !skip_mf && !skip_tp && !h1.should_strip_header(eng.scratch_headers, wire, n_b, fwd_opts) {
                     let ns = std.bytes.to_str(n_b) ?? ""
                     let vs = std.bytes.to_str(h.value.slice(wire)) ?? ""
                     fwd.push(h1.OwnedHeader.new(move ns, move vs))
                 }
+            }
+            if !child_tp_g.is_empty() {
+                fwd.push(h1.OwnedHeader.new("traceparent", move child_tp_g))
             }
             if next_max_forwards is .Some(mf_dec) {
                 fwd.push(h1.OwnedHeader.new("Max-Forwards", "$mf_dec"))
             }
 
             // Inject proxy headers AFTER stripping client headers (anti-Connection-stripping defense).
-            let host_str = std.bytes.to_str(host_bytes) ?? ""
             if !eng.slots[s].peer_ip_str.is_empty() {
                 let proto_s = if eng.slots[s].is_tls { "https" } else { "http" }
                 fwd.push(h1.OwnedHeader.new("X-Forwarded-For", eng.slots[s].peer_ip_str.clone()))
@@ -1637,11 +1709,6 @@ priv fn try_parse_request(
                 .Some(sp) => std.bytes.to_str(sp.slice(wire)) ?? ""
                 .None => ""
             }
-            let method_str = std.bytes.to_str(meta.method_span.slice(wire)) ?? "GET"
-            let tbuf = std.bytes.Bytes.with_capacity(pq_span.len() + 1u64)
-            let rw = proxy.TargetRewrite { pq_span, path_end, strip_prefix, prefix_len, is_asterisk }
-            proxy.write_rewritten_target(mut tbuf, target_bytes, rw)
-            let rewritten = tbuf.to_str() ?? "/"
 
             eng.slots[s].req_method = meta.method
             eng.slots[s].req_method_str = move method_str
@@ -1704,6 +1771,10 @@ priv fn finish_exchange(
     release_slot_resources(mut eng, mut poll, s, pool_upstream, now)
     release_slot_spool(mut eng, s)
     emit_access_log(mut eng, s, eng.slots[s].resp_status, eng.slots[s].resp_bytes_sent)
+    if eng.otel.enabled {
+        let sp_done = std.mem.replace(mut eng.slots[s].active_span, .None)
+        otel_finish_request(mut eng.otel, move sp_done, eng.slots[s].resp_status, now)
+    }
     eng.stats.requests_completed = eng.stats.requests_completed + 1u64
 
     if eng.slots[s].req_keep_alive {
@@ -3103,6 +3174,7 @@ priv fn serve_event_loop(
         }
         if tick_now >= next_sweep_ms {
             sweep_timeouts(mut eng, mut poll, mut tls_rt, tick_now)
+            otel_flush(mut eng.otel, tick_now, false)
             next_sweep_ms = tick_now + SWEEP_INTERVAL_MS
         }
         if !eng.pending_logs.is_empty() {
@@ -3114,7 +3186,8 @@ priv fn serve_event_loop(
         }
     }
 
-    // Flush any remaining access log lines before shutdown.
+    // Flush any remaining access log lines and OTEL spans before shutdown.
+    otel_flush(mut eng.otel, now_ms(), true)
     if !eng.pending_logs.is_empty() {
         let batch = move eng.pending_logs
         eng.pending_logs = []
