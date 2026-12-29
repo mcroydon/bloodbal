@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-12-28
+
+Built and verified on **Blood `0.0.26`**.
+
+### Changed
+- **Blood `0.0.26` toolchain & dependency upgrade**: Updated `workspace.blood`, all 8 locked dependencies in `package.lock`, `SECURITY.md`, and SHA-pinned `setup-blood` workflows (`ci.yml`, `release.yml`, `blood-bump.yml`) to Blood `0.0.26` (`5e39bf1df33b6f948a10ad29dc8060682bf0233d`).
+- **TUI API update (`app/dashboard.blood`)**: Updated `tui.Color` / `tui.COLOR_DEFAULT` to `ui.tokens.PackedColor` / `ui.tokens.PackedColor.default()` for Blood `0.0.26` compatibility.
+- **Embeddable `pkg/h1`**: Moved `pkg/h1/bench.blood` to `pkg/h1/bench_tests.blood` so external Git consumers (such as `bloodmist`) can import `bloodbal/pkg/h1` with pure `caps: []`.
+
 ## [0.3.1] — 2026-12-27
 
 Built and verified on **Blood `0.0.25`**.

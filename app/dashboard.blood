@@ -386,7 +386,7 @@ pub fn format_ewma_us(us: u64) -> str {
 }
 
 /// Renders one metric cell (label + bold value).
-priv fn draw_metric(mut v: tui.View<DashMsg>, label: str, val: str, fg: tui.Color) {
+priv fn draw_metric(mut v: tui.View<DashMsg>, label: str, val: str, fg: ui.tokens.PackedColor) {
     let th = v.theme()
     v.col(tui.Box { width: .Fill }) { mut v =>
         v.text(label, tui.TextOptions { foreground: th.quiet.foreground })
@@ -498,7 +498,7 @@ pub fn draw_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
                     }
                     let is_sel = vis_idx == st.selected
                     vis_idx = vis_idx + 1u64
-                    let row_bg = if is_sel { th.selected } else { tui.COLOR_DEFAULT }
+                    let row_bg = if is_sel { th.selected } else { ui.tokens.PackedColor.default() }
                     let (badge, badge_fg) = if row.draining {
                         ("DRAINING", th.warn.foreground)
                     } else if !row.active_healthy {
