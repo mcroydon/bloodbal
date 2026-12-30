@@ -140,7 +140,7 @@ priv fn run_worker(
     wcfg: WorkerConfig,
     stop_flag: std.sync.Atomic<bool>,
     reload_gen: std.sync.Atomic<u64>,
-) -> engine.Stats needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+) -> engine.Stats needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError } {
     let worker_args = Args {
         config: wcfg.config_path.clone(),
         listen: wcfg.listen_str.clone(),
@@ -375,7 +375,7 @@ pub fn main() -> u8 needs {
                 allow_non_loopback: allow_nl,
                 drain_ms,
             }
-            let total_stats = provide { std.tasks.PoolTasks } {
+            let total_stats = provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
                 scope {
                     let tasks: Vec<std.tasks.Task<engine.Stats, std.sys.IoError>> = []
                     for wi in 0u32..n_workers {
@@ -503,7 +503,7 @@ pub fn main() -> u8 needs {
         let admin_reload = std.sync.Atomic.new(0u64)
         let seen_admin_reload = 0u64
         let default_peer = default_tcp_peer(eng.config.listen)
-        let stats = provide { proxy.PeerInfo.Fixed(default_peer) } {
+        let stats = provide { proxy.PeerInfo.Fixed(default_peer), tls.awslc.Sys, tls.awslc.Live } {
             eng.serve_controlled_with_log(parsed.drain_ms, false, { =>
                 let sig_ev = std.sys.Signals.try_recv(signals) ?? .None
                 let cur_admin_reload = admin_reload.load(.Acquire)

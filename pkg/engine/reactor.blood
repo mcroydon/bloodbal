@@ -599,7 +599,7 @@ priv fn tls_handshake_timeout_ms(eng: Engine) -> u64 {
 }
 
 /// Flushes plaintext `c_tx` to the client socket, sealing into TLS 1.3 records when `is_tls` is true.
-priv fn client_flush(mut eng: Engine, mut tls_rt: TlsRuntime, s: u64) -> IoStep needs { std.sys.Net } {
+priv fn client_flush(mut eng: Engine, mut tls_rt: TlsRuntime, s: u64) -> IoStep needs { std.sys.Net, tls.Tls } {
     let cfd = eng.slots[s].client_fd
     if !eng.slots[s].is_tls {
         return flush_buf(cfd, mut eng.slots[s].c_tx)
@@ -622,7 +622,7 @@ priv fn client_recv_into(
     s: u64,
     to_utx: bool,
     cap: u64,
-) -> IoStep needs { std.sys.Net } {
+) -> IoStep needs { std.sys.Net, tls.Tls } {
     let cfd = eng.slots[s].client_fd
     if !eng.slots[s].is_tls {
         return if to_utx {
@@ -729,7 +729,7 @@ priv fn close_slot_with_err(
     s: u64,
     blame_upstream: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
     let phase = eng.slots[s].phase
     if phase == .Free {
         return
@@ -785,7 +785,7 @@ priv fn close_slot_with_err(
 }
 
 /// Closes client slot `s` completely without blaming the upstream backend.
-priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, s: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn close_slot(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, s: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
     close_slot_with_err(mut eng, mut poll, mut tls_rt, s, false, now)
 }
 
@@ -828,7 +828,7 @@ priv fn emit_access_log(mut eng: Engine, s: u64, status: u16, bytes_sent: u64) {
 }
 
 /// Transitions slot `s` to flush a plain-text HTTP error response and close.
-priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, s: u64, status: u16, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn fail_client(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, s: u64, status: u16, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
     emit_access_log(mut eng, s, status, body.len())
     release_slot_spool(mut eng, s)
     release_slot_resources(mut eng, mut poll, s, false, now)
@@ -866,7 +866,7 @@ priv fn try_consume_rate_limit(mut eng: Engine, now: u64) -> bool {
 }
 
 /// Sends RFC 6585 `429 Too Many Requests` with `Retry-After` and `X-RateLimit-*` headers.
-priv fn fail_rate_limited(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, s: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn fail_rate_limited(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, s: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
     let body = "rate limit exceeded\n"
     emit_access_log(mut eng, s, 429u16, body.len())
     release_slot_spool(mut eng, s)
@@ -889,7 +889,7 @@ priv fn fail_rate_limited(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt:
 }
 
 /// Sends RFC 9110 §15.5.6 `405 Method Not Allowed` with mandatory `Allow` header and closes.
-priv fn fail_method_not_allowed(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, s: u64, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn fail_method_not_allowed(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, s: u64, body: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
     emit_access_log(mut eng, s, 405u16, body.len())
     release_slot_spool(mut eng, s)
     release_slot_resources(mut eng, mut poll, s, false, now)
@@ -1070,7 +1070,7 @@ priv fn start_upstream_attempt(
     s: u64,
     exclude: Option<u32>,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     eng.slots[s].u_rx.clear()
     eng.slots[s].resp_any_bytes = false
     eng.slots[s].resp_interim_count = 0u32
@@ -1213,7 +1213,7 @@ priv fn handle_upstream_failure(
     s: u64,
     err: proxy.UpstreamError,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     let was_reproxy = eng.slots[s].is_reproxy_url
     let failed_bidx = eng.slots[s].backend_idx
     release_slot_resources(mut eng, mut poll, s, false, now)
@@ -1275,7 +1275,7 @@ priv fn drive_send_upstream(
     mut tls_rt: TlsRuntime,
     s: u64,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     if eng.slots[s].u_tx_sent < eng.slots[s].u_tx.len() {
         let st = flush_buf_from(eng.slots[s].upstream_fd, eng.slots[s].u_tx, eng.slots[s].u_tx_sent)
         match st {
@@ -1399,7 +1399,7 @@ priv fn advance_req_body(
     mut tls_rt: TlsRuntime,
     s: u64,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     let max_body = eng.config.limits.max_body_bytes
     match eng.slots[s].req_framing {
         .None => {
@@ -1492,7 +1492,7 @@ priv fn try_parse_request(
     mut tls_rt: TlsRuntime,
     s: u64,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     if eng.slots[s].c_rx.is_empty() {
         return
     }
@@ -1828,7 +1828,7 @@ priv fn finish_exchange(
     s: u64,
     pool_upstream: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     if !eng.slots[s].is_reproxy_url && eng.slots[s].upstream_fd >= 0i32 && eng.slots[s].upstream_gen == eng.config_gen {
         let elapsed_ns = if eng.tick_ns >= eng.slots[s].req_start_ns { eng.tick_ns - eng.slots[s].req_start_ns } else { 0u64 }
         let pidx = eng.slots[s].pool_idx.to_u64()
@@ -1872,7 +1872,7 @@ priv fn advance_resp_body(
     s: u64,
     upstream_eof: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     let body_done = match eng.slots[s].resp_relay {
         .None => true
         .Fixed { remaining } => {
@@ -2013,7 +2013,7 @@ priv fn try_parse_response(
     mut tls_rt: TlsRuntime,
     s: u64,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     loop {
         if eng.slots[s].u_rx.is_empty() {
             return
@@ -2289,7 +2289,7 @@ priv fn drive_send_file(
     mut tls_rt: TlsRuntime,
     s: u64,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     if client_has_pending_tx(eng, s) {
         let fl = client_flush(mut eng, mut tls_rt, s)
         match fl {
@@ -2380,7 +2380,7 @@ priv fn drive_tunnel(
     readable: bool,
     writable: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
     if !is_upstream {
         if readable && eng.slots[s].u_tx.len() < BACKPRESSURE_WATERMARK {
             match client_recv_into(mut eng, mut tls_rt, s, true, IO_CHUNK_BYTES) {
@@ -2453,7 +2453,7 @@ priv fn on_slot_event(
     writable: bool,
     dead: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls } {
     if s >= eng.slots.len() || eng.slots[s].phase == .Free {
         return
     }
@@ -2835,7 +2835,7 @@ priv fn admit_client_fd(
     raw_fd: i32,
     is_unix: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, proxy.PeerInfo } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, proxy.PeerInfo, tls.Tls } {
     if raw_fd < 0i32 {
         return
     }
@@ -2939,7 +2939,7 @@ priv fn accept_all(
     listener: i32,
     is_unix: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, proxy.PeerInfo } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, proxy.PeerInfo, tls.Tls } {
     loop {
         let l = std.os.from_raw(listener)
         let accepted: Option<std.os.Fd> = try {
@@ -3008,7 +3008,7 @@ priv fn accept_admin(
 }
 
 /// Sweeps per-slot phase deadlines (Slowloris / upstream timeout protection) and idle pool TTLs.
-priv fn sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+priv fn sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
     for s in 0u64..eng.slots.len() {
         let phase = eng.slots[s].phase
         if phase == .Free {
@@ -3053,7 +3053,7 @@ priv fn serve_event_loop(
     on_tick: () -> LoopAction,
     on_admin_reload: () -> (),
     on_log: (str) -> (),
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, tls.Tls } fails { std.sys.IoError } {
     let tls_rt = try {
         tls_runtime_init(eng.config.tls)?
     } catch {
@@ -3318,7 +3318,7 @@ pub fn Engine.serve_full(
     on_tick: () -> LoopAction,
     on_admin_reload: () -> (),
     on_log: (str) -> (),
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, tls.Tls } fails { std.sys.IoError } {
     let nb = try std.sys.Net.set_nonblocking(listener, true)
     let raw_listener = std.os.into_raw(move listener)
     let raw_admin: i32 = match move admin_listener {
@@ -3366,7 +3366,7 @@ pub fn Engine.serve_worker_with_log(
     on_tick: () -> LoopAction,
     on_admin_reload: () -> (),
     on_log: (str) -> (),
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, tls.Tls } fails { std.sys.IoError } {
     let wnb = try std.sys.Net.set_nonblocking(handoff_wake, true)
     let raw_wake = std.os.into_raw(move handoff_wake)
     if wnb is .Err(e) {
@@ -3421,7 +3421,7 @@ pub fn Engine.serve_with_control(
     move admin_listener: Option<std.os.Fd>,
     drain_ms: u64,
     on_tick: () -> LoopAction,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, tls.Tls } fails { std.sys.IoError } {
     eng.serve_full(move listener, is_unix, move admin_listener, drain_ms, on_tick, { => () }) { _ => () }?
 }
 
@@ -3434,7 +3434,7 @@ pub fn Engine.serve_with_admin(
     move admin_listener: Option<std.os.Fd>,
     drain_ms: u64,
     should_stop: () -> bool,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, tls.Tls } fails { std.sys.IoError } {
     eng.serve_with_control(move listener, is_unix, move admin_listener, drain_ms) { =>
         if should_stop() { LoopAction.DrainAndStop } else { LoopAction.Continue }
     }?
@@ -3447,7 +3447,7 @@ pub fn Engine.serve_listener(
     is_unix: bool,
     drain_ms: u64,
     should_stop: () -> bool,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, tls.Tls } fails { std.sys.IoError } {
     eng.serve_with_admin(move listener, is_unix, .None, drain_ms, should_stop)?
 }
 
@@ -3460,7 +3460,7 @@ pub fn Engine.serve_controlled_with_log(
     on_tick: () -> LoopAction,
     on_admin_reload: () -> (),
     on_log: (str) -> (),
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, tls.Tls } fails { std.sys.IoError } {
     let admin_fd: Option<std.os.Fd> = match eng.config.admin {
         .Some(.Tcp { addr }) => .Some(std.sys.Net.listen(addr, std.sys.ListenOptions {})?)
         .Some(.Unix { path, mode }) => .Some(std.sys.Unix.listen_with_mode(path, 64i32, mode)?)
@@ -3491,7 +3491,7 @@ pub fn Engine.serve_controlled(
     mut eng: Engine,
     drain_ms: u64,
     on_tick: () -> LoopAction,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, tls.Tls } fails { std.sys.IoError } {
     eng.serve_controlled_with_log(drain_ms, false, on_tick, { => () }) { _ => () }?
 }
 
@@ -3500,7 +3500,7 @@ pub fn Engine.serve(
     mut eng: Engine,
     drain_ms: u64,
     should_stop: () -> bool,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, tls.Tls } fails { std.sys.IoError } {
     eng.serve_controlled(drain_ms) { =>
         if should_stop() { LoopAction.DrainAndStop } else { LoopAction.Continue }
     }?

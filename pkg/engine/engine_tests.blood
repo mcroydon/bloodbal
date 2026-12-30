@@ -38,7 +38,9 @@ priv fn run_proxy_raw(
         proxy.ConfigError { message } => fail std.sys.io(.Invalid, message)
     }
     let listener = std.os.from_raw(raw_listener)
-    eng.serve_listener(move listener, false, 500u64) { => stop.load(.Acquire) }?
+    provide { tls.Unaudited } {
+        eng.serve_listener(move listener, false, 500u64) { => stop.load(.Acquire) }?
+    }
 }
 
 /// Reads from blocking `fd` until `marker` appears in `buf` or EOF.
@@ -479,7 +481,9 @@ priv fn run_proxy_with_admin_raw(
     }
     let listener = std.os.from_raw(raw_listener)
     let admin = std.os.from_raw(raw_admin)
-    eng.serve_with_admin(move listener, false, .Some(move admin), 500u64) { => stop.load(.Acquire) }?
+    provide { tls.Unaudited } {
+        eng.serve_with_admin(move listener, false, .Some(move admin), 500u64) { => stop.load(.Acquire) }?
+    }
 }
 
 priv fn run_tagged_backend(raw_listener: i32, tag: str, req_count: u64) needs { std.sys.Net } {
@@ -572,21 +576,23 @@ priv fn run_proxy_with_reload_raw(
     }
     let listener = std.os.from_raw(raw_listener)
     let admin = std.os.from_raw(raw_admin)
-    eng.serve_with_control(move listener, false, .Some(move admin), 500u64) { =>
-        let c = cmd.swap(0u64, .AcqRel)
-        if c == 3u64 {
-            LoopAction.DrainAndStop
-        } else if c == 1u64 {
-            LoopAction.ReloadFailed
-        } else if c == 2u64 {
-            match try proxy.Config.from_toml(reloaded_toml) {
-                .Ok(next_cfg) => LoopAction.Reload { config: move next_cfg }
-                .Err(_) => LoopAction.ReloadFailed
+    provide { tls.Unaudited } {
+        eng.serve_with_control(move listener, false, .Some(move admin), 500u64) { =>
+            let c = cmd.swap(0u64, .AcqRel)
+            if c == 3u64 {
+                LoopAction.DrainAndStop
+            } else if c == 1u64 {
+                LoopAction.ReloadFailed
+            } else if c == 2u64 {
+                match try proxy.Config.from_toml(reloaded_toml) {
+                    .Ok(next_cfg) => LoopAction.Reload { config: move next_cfg }
+                    .Err(_) => LoopAction.ReloadFailed
+                }
+            } else {
+                LoopAction.Continue
             }
-        } else {
-            LoopAction.Continue
-        }
-    }?
+        }?
+    }
 }
 
 test "end-to-end live config hot-reload preserves backend state, updates routes, and tracks counters" {
@@ -916,9 +922,11 @@ priv fn run_reuseport_worker(
     } catch {
         proxy.ConfigError { message } => fail std.sys.io(.Invalid, message)
     }
-    eng.serve_controlled_with_log(500u64, true, { =>
-        if stop.load(.Acquire) { LoopAction.DrainAndStop } else { LoopAction.Continue }
-    }, { => () }) { _ => () }?
+    provide { tls.Unaudited } {
+        eng.serve_controlled_with_log(500u64, true, { =>
+            if stop.load(.Acquire) { LoopAction.DrainAndStop } else { LoopAction.Continue }
+        }, { => () }) { _ => () }?
+    }
 }
 
 test "end-to-end multi-worker SO_REUSEPORT serves concurrent requests across 2 reactor threads" {
@@ -974,11 +982,13 @@ priv fn run_handoff_worker(
         }
     }
     let wake_r = std.os.from_raw(raw_wake_r)
-    eng.serve_worker_with_log(false, move wake_r, 500u64, { mut out =>
-        let _ = std.sync.Channel.drain(inbox, mut out)
-    }, { =>
-        if stop.load(.Acquire) { LoopAction.DrainAndStop } else { LoopAction.Continue }
-    }, { => () }) { _ => () }?
+    provide { tls.Unaudited } {
+        eng.serve_worker_with_log(false, move wake_r, 500u64, { mut out =>
+            let _ = std.sync.Channel.drain(inbox, mut out)
+        }, { =>
+            if stop.load(.Acquire) { LoopAction.DrainAndStop } else { LoopAction.Continue }
+        }, { => () }) { _ => () }?
+    }
 }
 
 test "end-to-end multi-worker round-robin handoff balances evenly across 2 reactor threads" {
