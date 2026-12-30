@@ -465,6 +465,9 @@ pub fn main() -> u8 needs {
                             agg.tls_handshakes_completed = agg.tls_handshakes_completed + ws.tls_handshakes_completed
                             agg.tls_handshakes_failed = agg.tls_handshakes_failed + ws.tls_handshakes_failed
                             agg.requests_rate_limited = agg.requests_rate_limited + ws.requests_rate_limited
+                            agg.h2_connections = agg.h2_connections + ws.h2_connections
+                            agg.h2_streams_completed = agg.h2_streams_completed + ws.h2_streams_completed
+                            agg.h2_streams_reset = agg.h2_streams_reset + ws.h2_streams_reset
                         }
                     }
                     for wi in 0u64..nw_u64 {

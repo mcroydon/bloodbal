@@ -90,6 +90,12 @@ priv fn render_status_json(eng: Engine) -> std.bytes.Bytes {
     b.push_u64(eng.stats.requests_rate_limited)
     b.push_str(",\"tls_handshakes_failed\":")
     b.push_u64(eng.stats.tls_handshakes_failed)
+    b.push_str(",\"http2_enabled\":true,\"h2_connections\":")
+    b.push_u64(eng.stats.h2_connections)
+    b.push_str(",\"h2_streams_completed\":")
+    b.push_u64(eng.stats.h2_streams_completed)
+    b.push_str(",\"h2_streams_reset\":")
+    b.push_u64(eng.stats.h2_streams_reset)
     b.push_str("}\n")
     b
 }
@@ -191,6 +197,9 @@ pub fn render_prometheus_metrics(eng: Engine, now: u64) -> std.bytes.Bytes {
     push_prom_counter(mut out, "bloodbal_tls_handshakes_completed_total", "Total completed TLS 1.3 handshakes", eng.stats.tls_handshakes_completed)
     push_prom_counter(mut out, "bloodbal_requests_rate_limited_total", "Total requests rejected with HTTP 429", eng.stats.requests_rate_limited)
     push_prom_counter(mut out, "bloodbal_tls_handshakes_failed_total", "Total failed or timed-out TLS 1.3 handshakes", eng.stats.tls_handshakes_failed)
+    push_prom_counter(mut out, "bloodbal_h2_connections_total", "Total HTTP/2 (h2 and h2c) connections accepted", eng.stats.h2_connections)
+    push_prom_counter(mut out, "bloodbal_h2_streams_completed_total", "Total completed HTTP/2 streams", eng.stats.h2_streams_completed)
+    push_prom_counter(mut out, "bloodbal_h2_streams_reset_total", "Total reset HTTP/2 streams", eng.stats.h2_streams_reset)
 
     out.push_str("# HELP bloodbal_backend_active_conns Active connections per backend\n# TYPE bloodbal_backend_active_conns gauge\n")
     for pi in 0u64..eng.pools.len() {

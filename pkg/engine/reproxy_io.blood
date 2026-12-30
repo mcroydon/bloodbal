@@ -154,6 +154,82 @@ pub fn open_reproxy_file(
     }
 }
 
+/// Protocol-neutral reproxy file open outcome (used by HTTP/2 `X-Reproxy-File` streaming).
+pub enum ReproxyFileMeta {
+    Ready {
+        status: u16
+        content_type: str
+        content_range: str
+        stream: FileStream
+    }
+    Error {
+        status: u16
+        body: str
+        content_range: str
+    }
+}
+
+/// Opens `full_path` under `mount_root` with symlink-escape protection and returns structured metadata.
+pub fn open_reproxy_file_meta(
+    mount_root: str,
+    full_path: str,
+    range_header: Option<[u8]>,
+) -> ReproxyFileMeta needs { std.sys.Fs } {
+    let canon_root = try { std.sys.Fs.resolve(mount_root)? } catch {
+        std.sys.IoError { .. } => {
+            return .Error { status: 502u16, body: "reproxy mount unavailable\n", content_range: "" }
+        }
+    }
+    let canon_file = try { std.sys.Fs.resolve(full_path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let status: u16 = if kind is .NotFound { 404u16 } else { 502u16 }
+            let body = if status == 404u16 { "not found\n" } else { "reproxy file unavailable\n" }
+            return .Error { status, body, content_range: "" }
+        }
+    }
+    if !is_within_root(canon_root, canon_file) {
+        return .Error { status: 403u16, body: "forbidden\n", content_range: "" }
+    }
+    let file_fd = try { std.sys.Fs.open(canon_file, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let status: u16 = if kind is .NotFound { 404u16 } else { 403u16 }
+            return .Error { status, body: "reproxy open denied\n", content_range: "" }
+        }
+    }
+    let st = try { std.sys.Fs.stat_fd(file_fd)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close(move file_fd) ?? ()
+            return .Error { status: 502u16, body: "reproxy stat failed\n", content_range: "" }
+        }
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close(move file_fd) ?? ()
+        return .Error { status: 403u16, body: "not a regular file\n", content_range: "" }
+    }
+    let total_len = st.len
+    let content_type = std.mime.from_path(canon_file) ?? "application/octet-stream"
+    let (status, offset, send_len, content_range) = match range_header {
+        .Some(rh) => {
+            match proxy.parse_byte_range(rh, total_len) {
+                .Satisfied { range } => (206u16, range.start, range.len(), "bytes ${range.start}-${range.end}/$total_len")
+                .Unsatisfiable { total_len: tl } => {
+                    std.sys.Fs.close(move file_fd) ?? ()
+                    return .Error { status: 416u16, body: "", content_range: "bytes */$tl" }
+                }
+                .Ignore => (200u16, 0u64, total_len, "")
+            }
+        }
+        .None => (200u16, 0u64, total_len, "")
+    }
+    let raw_fd = std.os.into_raw(move file_fd)
+    .Ready {
+        status,
+        content_type,
+        content_range,
+        stream: FileStream { fd: raw_fd, offset, remaining: send_len },
+    }
+}
+
 /// Outcome of one non-blocking socket or `sendfile` I/O step.
 @derive(Eq, Show, Copy)
 pub enum IoStep {

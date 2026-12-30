@@ -1,0 +1,1729 @@
+/// Multiplexed HTTP/2 (`h2` ALPN over AWS-LC TLS 1.3 and `h2c` prior-knowledge) exchange table.
+///
+/// Decouples transport connections (`ConnSlot` + `http.H2Conn`) from logical HTTP exchanges
+/// (`H2Exchange`) so one client connection multiplexes up to 128 concurrent streams with:
+/// - True streaming flow-control backpressure (`H2Mode.Streaming` + `release_stream_capacity`)
+/// - Immediate `RST_STREAM` cancellation of upstream FDs & open `X-Reproxy-File` streams
+/// - Shared `IdlePool` upstream keep-alive reuse, routing, rate limiting, access logging & OTEL
+/// - RFC 9113 header hygiene (hop-by-hop stripping, Cookie merging, Via loop detection, GOAWAY drain)
+namespace engine
+
+priv const H2_MAX_STREAMS_PER_CONN: u32 = 128u32
+priv const H2_MAX_SEND_BODY_CAP: u64 = 1_073_741_824u64
+priv const H2_STREAM_BACKPRESSURE_CAP: u64 = 262_144u64
+priv const H2_MAX_CONCURRENT_EXCHANGES_SOFT: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+priv enum H2ExPhase {
+    Free
+    RecvReqBody
+    ConnectUpstream
+    SendUpstream
+    ReadRespHead
+    RelayRespBody
+    SendFile
+}
+
+/// One logical multiplexed HTTP/2 request/response stream bound to `(conn_slot, stream_id)`.
+priv struct H2Exchange {
+    phase: H2ExPhase
+    conn_slot: u64
+    stream_id: u32
+    upstream_fd: i32
+    u_interest: u8
+    u_rx: std.bytes.Bytes
+    u_tx: std.bytes.Bytes
+    u_tx_sent: u64
+    pool_idx: u32
+    backend_idx: u32
+    upstream_gen: u64
+    attempt: u32
+    reused_conn: bool
+    req_method: h1.Method
+    req_method_str: str
+    req_target: str
+    req_host: str
+    req_scheme: str
+    req_range_hdr: str
+    req_fwd_headers: Vec<h1.OwnedHeader>
+    req_body: std.bytes.Bytes
+    req_has_body: bool
+    req_start_ns: u64
+    resp_keep_alive: bool
+    resp_relay: RespRelayMode
+    resp_chunk_dec: h1.ChunkDecoder
+    resp_any_bytes: bool
+    resp_interim_count: u32
+    resp_status: u16
+    resp_bytes_sent: u64
+    file_stream: FileStream
+    has_file: bool
+    reproxy_kind: str
+    exchange_start_ns: u64
+    deadline_ms: u64
+    active_span: Option<otel.Span>
+}
+
+priv fn H2Exchange.empty() -> H2Exchange {
+    H2Exchange {
+        phase: .Free,
+        conn_slot: 0u64,
+        stream_id: 0u32,
+        upstream_fd: -1i32,
+        u_interest: INTEREST_NONE,
+        u_rx: std.bytes.Bytes.new(),
+        u_tx: std.bytes.Bytes.new(),
+        u_tx_sent: 0u64,
+        pool_idx: 0u32,
+        backend_idx: 0u32,
+        upstream_gen: 0u64,
+        attempt: 0u32,
+        reused_conn: false,
+        req_method: .Get,
+        req_method_str: "",
+        req_target: "",
+        req_host: "",
+        req_scheme: "http",
+        req_range_hdr: "",
+        req_fwd_headers: [],
+        req_body: std.bytes.Bytes.new(),
+        req_has_body: false,
+        req_start_ns: 0u64,
+        resp_keep_alive: false,
+        resp_relay: .None,
+        resp_chunk_dec: h1.ChunkDecoder.new_response(h1.Limits.default()),
+        resp_any_bytes: false,
+        resp_interim_count: 0u32,
+        resp_status: 0u16,
+        resp_bytes_sent: 0u64,
+        file_stream: FileStream { fd: -1i32, offset: 0u64, remaining: 0u64 },
+        has_file: false,
+        reproxy_kind: "",
+        exchange_start_ns: 0u64,
+        deadline_ms: 0u64,
+        active_span: .None,
+    }
+}
+
+/// Encodes an `H2Exchange` index into `Engine.up_fd_owner` (distinct from `-1` idle and `>= 0` H1 slots).
+@inline(always)
+priv fn h2_owner_tag(ex: u64) -> i64 {
+    -(ex.to_i64()) - 2i64
+}
+
+/// Returns true when `buf` starts with the exact 24-byte HTTP/2 prior-knowledge preface.
+priv fn h2_has_full_preface(buf: [u8]) -> bool {
+    let pref = std.bytes.of_str(http.H2_PREFACE)
+    if buf.len() < pref.len() { return false }
+    std.bytes.eq(buf[0..pref.len()], pref)
+}
+
+/// Returns true when `buf` is a non-empty strict prefix of the 24-byte HTTP/2 preface (`h2c`).
+priv fn h2_is_preface_prefix(buf: [u8]) -> bool {
+    let pref = std.bytes.of_str(http.H2_PREFACE)
+    if buf.is_empty() || buf.len() >= pref.len() { return false }
+    std.bytes.eq(buf, pref[0..buf.len()])
+}
+
+priv fn ensure_h2_conn_slot(mut eng: Engine, s: u64) {
+    let need = s + 1u64
+    if eng.h2_conns.len() < need {
+        eng.h2_conns.reserve(need - eng.h2_conns.len())
+        while eng.h2_conns.len() < need {
+            eng.h2_conns.push(.None)
+        }
+    }
+}
+
+priv fn alloc_h2_exchange(mut eng: Engine) -> Option<u64> {
+    for i in 0u64..eng.h2_exchanges.len() {
+        if eng.h2_exchanges[i].phase == .Free {
+            return .Some(i)
+        }
+    }
+    if eng.h2_exchanges.len() >= H2_MAX_CONCURRENT_EXCHANGES_SOFT {
+        return .None
+    }
+    let idx = eng.h2_exchanges.len()
+    eng.h2_exchanges.push(H2Exchange.empty())
+    .Some(idx)
+}
+
+priv fn find_h2_exchange(eng: Engine, conn_slot: u64, stream_id: u32) -> Option<u64> {
+    for i in 0u64..eng.h2_exchanges.len() {
+        if eng.h2_exchanges[i].phase != .Free
+            && eng.h2_exchanges[i].conn_slot == conn_slot
+            && eng.h2_exchanges[i].stream_id == stream_id
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn h2_conn_active_streams(eng: Engine, s: u64) -> u64 {
+    if s >= eng.h2_conns.len() { return 0u64 }
+    match eng.h2_conns[s] {
+        .Some(c) => c.active()
+        .None => 0u64
+    }
+}
+
+priv fn h2_stream_send_backpressured(eng: Engine, s: u64, stream_id: u32) -> bool {
+    if eng.slots[s].c_tx.len() + eng.slots[s].wire_tx.len() >= BACKPRESSURE_WATERMARK {
+        return true
+    }
+    if s >= eng.h2_conns.len() { return false }
+    match eng.h2_conns[s] {
+        .Some(c) => c.stream_pending(stream_id) >= H2_STREAM_BACKPRESSURE_CAP
+        .None => false
+    }
+}
+
+priv fn h2_flush_scratch(mut eng: Engine, mut tls_rt: TlsRuntime, s: u64) -> IoStep needs { std.sys.Net, tls.Tls } {
+    if !eng.h2_scratch.is_empty() {
+        eng.slots[s].c_tx.push_bytes(eng.h2_scratch.view_of())
+        eng.h2_scratch.clear()
+    }
+    if client_has_pending_tx(eng, s) {
+        client_flush(mut eng, mut tls_rt, s)
+    } else {
+        .Blocked
+    }
+}
+
+priv fn h2_random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    try { std.crypto.SipKey.random()? } catch {
+        std.os.Errno { .. } => std.crypto.SipKey.from_bytes([0u8; 16])
+    }
+}
+
+priv fn h2_lowercase_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(h1.ascii_lower(src[i]))
+    }
+    out
+}
+
+priv fn h2_is_forbidden_resp_header(name: [u8]) -> bool {
+    h1.eq_ignore_ascii_case_str(name, "connection")
+        || h1.eq_ignore_ascii_case_str(name, "keep-alive")
+        || h1.eq_ignore_ascii_case_str(name, "proxy-connection")
+        || h1.eq_ignore_ascii_case_str(name, "transfer-encoding")
+        || h1.eq_ignore_ascii_case_str(name, "upgrade")
+}
+
+priv fn h2_via_str(eng: Engine) -> str {
+    "2.0 ${eng.config.pseudonym}"
+}
+
+priv fn h2_has_via_pseudonym_str(val: [u8], pseudonym: str) -> bool {
+    if pseudonym.is_empty() || val.is_empty() { return false }
+    let s = std.text.from_utf8_lossy(val)
+    s.contains(pseudonym)
+}
+
+priv fn h2_sync_exchange_upstream(mut eng: Engine, mut poll: std.sys.Poller, ex: u64) needs { std.sys.Poll } {
+    let phase = eng.h2_exchanges[ex].phase
+    let ufd = eng.h2_exchanges[ex].upstream_fd
+    if phase == .Free || ufd < 0i32 { return }
+    let s = eng.h2_exchanges[ex].conn_slot
+    let sid = eng.h2_exchanges[ex].stream_id
+    let want_u_read = match phase {
+        .SendUpstream | .ReadRespHead => true
+        .RelayRespBody => !h2_stream_send_backpressured(eng, s, sid)
+        _ => false
+    }
+    let has_utx_left = eng.h2_exchanges[ex].u_tx_sent < eng.h2_exchanges[ex].u_tx.len()
+    let want_u_write = phase == .ConnectUpstream || (phase == .SendUpstream && has_utx_left)
+    let want_u: u8 = (if want_u_read { INTEREST_R } else { 0u8 }) | (if want_u_write { INTEREST_W } else { 0u8 })
+    eng.h2_exchanges[ex].u_interest = sync_fd_interest(mut poll, ufd, upstream_fd_token(ufd), eng.h2_exchanges[ex].u_interest, want_u)
+}
+
+priv fn h2_release_exchange_resources(mut eng: Engine, mut poll: std.sys.Poller, ex: u64, pool_upstream: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if eng.h2_exchanges[ex].has_file {
+        close_raw_file(eng.h2_exchanges[ex].file_stream.fd)
+        eng.h2_exchanges[ex].file_stream.fd = -1i32
+        eng.h2_exchanges[ex].has_file = false
+    }
+    let ufd = eng.h2_exchanges[ex].upstream_fd
+    if ufd >= 0i32 {
+        let u_int = eng.h2_exchanges[ex].u_interest
+        eng.h2_exchanges[ex].upstream_fd = -1i32
+        eng.h2_exchanges[ex].u_interest = INTEREST_NONE
+        set_up_fd_owner(mut eng, ufd, -1i64)
+        let same_gen = eng.h2_exchanges[ex].upstream_gen == eng.config_gen
+        if pool_upstream && same_gen {
+            let pidx = eng.h2_exchanges[ex].pool_idx
+            let bidx = eng.h2_exchanges[ex].backend_idx
+            if pidx.to_u64() < eng.pools.len() && bidx.to_u64() < eng.pools[pidx.to_u64()].backends.len() {
+                let max_idle = eng.pools[pidx.to_u64()].max_idle_per_backend
+                if eng.idle_pool.put_if_room(pidx, bidx, ufd, now, max_idle) {
+                    let reg = sync_fd_interest(mut poll, ufd, upstream_fd_token(ufd), u_int, INTEREST_R)
+                    if reg != INTEREST_R {
+                        let _ = eng.idle_pool.evict_fd(mut poll, ufd)
+                    }
+                    return
+                }
+            }
+        }
+        if u_int != INTEREST_NONE {
+            poll_drop(mut poll, ufd)
+        }
+        close_raw_net(ufd)
+    }
+}
+
+priv fn h2_emit_access_log(mut eng: Engine, ex: u64, status: u16, bytes_sent: u64) {
+    if eng.config.access_log == .None { return }
+    let s = eng.h2_exchanges[ex].conn_slot
+    if s >= eng.slots.len() || eng.slots[s].is_admin { return }
+    let now_ns = eng.tick_ns
+    let start_ns = eng.h2_exchanges[ex].exchange_start_ns
+    let lat_us = if start_ns > 0u64 && now_ns >= start_ns { (now_ns - start_ns) / 1000u64 } else { 0u64 }
+    let pidx = eng.h2_exchanges[ex].pool_idx.to_u64()
+    let bidx = eng.h2_exchanges[ex].backend_idx.to_u64()
+    let pool_name = if eng.h2_exchanges[ex].upstream_gen == eng.config_gen && pidx < eng.pools.len() {
+        eng.pools[pidx].name.clone()
+    } else {
+        ""
+    }
+    let backend_txt = if eng.h2_exchanges[ex].upstream_gen == eng.config_gen && pidx < eng.pools.len() && bidx < eng.pools[pidx].backends.len() {
+        backend_addr_text(eng.pools[pidx].backends[bidx].addr)
+    } else {
+        ""
+    }
+    let entry = AccessLogEntry {
+        peer_ip: eng.slots[s].peer.ip_text(),
+        method: eng.h2_exchanges[ex].req_method_str.clone(),
+        target: eng.h2_exchanges[ex].req_target.clone(),
+        host: eng.h2_exchanges[ex].req_host.clone(),
+        status,
+        bytes_sent,
+        latency_us: lat_us,
+        pool: move pool_name,
+        backend: move backend_txt,
+        reproxy: eng.h2_exchanges[ex].reproxy_kind.clone(),
+    }
+    let line = format_access_log(entry, eng.config.access_log)
+    if !line.is_empty() {
+        eng.pending_logs.push(move line)
+    }
+}
+
+priv fn h2_free_exchange(mut eng: Engine, mut poll: std.sys.Poller, ex: u64, pool_upstream: bool, blame_upstream: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let phase = eng.h2_exchanges[ex].phase
+    if phase == .Free { return }
+    let had_upstream = phase == .ConnectUpstream || phase == .SendUpstream || phase == .ReadRespHead || phase == .RelayRespBody
+    if had_upstream && eng.h2_exchanges[ex].upstream_fd >= 0i32 && eng.h2_exchanges[ex].upstream_gen == eng.config_gen {
+        let pidx = eng.h2_exchanges[ex].pool_idx.to_u64()
+        if pidx < eng.pools.len() {
+            if blame_upstream {
+                eng.pools[pidx].release_err(eng.h2_exchanges[ex].backend_idx, now)
+            } else if !pool_upstream {
+                eng.pools[pidx].release_cancel(eng.h2_exchanges[ex].backend_idx)
+            }
+        }
+    }
+    h2_release_exchange_resources(mut eng, mut poll, ex, pool_upstream, now)
+    let _ = std.mem.replace(mut eng.h2_exchanges[ex].active_span, .None)
+    eng.h2_exchanges[ex].u_rx.clear()
+    eng.h2_exchanges[ex].u_tx.clear()
+    eng.h2_exchanges[ex].u_tx_sent = 0u64
+    eng.h2_exchanges[ex].req_body.clear()
+    eng.h2_exchanges[ex].req_fwd_headers.clear()
+    eng.h2_exchanges[ex].req_method_str = ""
+    eng.h2_exchanges[ex].req_target = ""
+    eng.h2_exchanges[ex].req_host = ""
+    eng.h2_exchanges[ex].req_range_hdr = ""
+    eng.h2_exchanges[ex].reproxy_kind = ""
+    eng.h2_exchanges[ex].phase = .Free
+}
+
+/// Aborts all active `H2Exchange` streams bound to client connection slot `s` and releases `H2Conn`.
+priv fn h2_abort_conn_exchanges(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    for i in 0u64..eng.h2_exchanges.len() {
+        if eng.h2_exchanges[i].phase != .Free && eng.h2_exchanges[i].conn_slot == s {
+            h2_free_exchange(mut eng, mut poll, i, false, false, now)
+        }
+    }
+    if s < eng.h2_conns.len() {
+        eng.h2_conns[s] = .None
+    }
+}
+
+priv fn h2_reset_stream(mut eng: Engine, s: u64, stream_id: u32, code: http.H2Code) {
+    if s >= eng.h2_conns.len() { return }
+    let taken = std.mem.replace(mut eng.h2_conns[s], .None)
+    if move taken is .Some(c) {
+        c.reset(stream_id, code, mut eng.h2_scratch)
+        eng.h2_conns[s] = .Some(move c)
+    }
+}
+
+priv fn h2_send_headers_raw(mut eng: Engine, s: u64, stream_id: u32, move hdrs: Vec<http.H2Field>, end_stream: bool) -> bool {
+    if s >= eng.h2_conns.len() { return false }
+    let taken = std.mem.replace(mut eng.h2_conns[s], .None)
+    if move taken is .Some(c) {
+        let r: Result<(), http.H2Error> = try {
+            c.send_headers(stream_id, move hdrs, end_stream, mut eng.h2_scratch)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        eng.h2_conns[s] = .Some(move c)
+        r.is_ok()
+    } else {
+        false
+    }
+}
+
+priv fn h2_send_data_raw(mut eng: Engine, s: u64, stream_id: u32, data: [u8], end_stream: bool) -> bool {
+    if s >= eng.h2_conns.len() { return false }
+    let taken = std.mem.replace(mut eng.h2_conns[s], .None)
+    if move taken is .Some(c) {
+        let r: Result<(), http.H2Error> = try {
+            c.send_data(stream_id, data, end_stream, mut eng.h2_scratch)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        eng.h2_conns[s] = .Some(move c)
+        r.is_ok()
+    } else {
+        false
+    }
+}
+
+priv fn h2_release_cap_raw(mut eng: Engine, s: u64, stream_id: u32, n: u64) {
+    if s >= eng.h2_conns.len() || n == 0u64 { return }
+    let taken = std.mem.replace(mut eng.h2_conns[s], .None)
+    if move taken is .Some(c) {
+        let r: Result<(), http.H2Error> = try {
+            c.release_stream_capacity(stream_id, n, mut eng.h2_scratch)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        if r.is_err() {
+            c.reset(stream_id, .FlowControl, mut eng.h2_scratch)
+        }
+        eng.h2_conns[s] = .Some(move c)
+    }
+}
+
+priv fn h2_send_continue_raw(mut eng: Engine, s: u64, stream_id: u32) {
+    if s >= eng.h2_conns.len() { return }
+    let taken = std.mem.replace(mut eng.h2_conns[s], .None)
+    if move taken is .Some(c) {
+        let r: Result<(), http.H2Error> = try {
+            c.send_continue(stream_id, mut eng.h2_scratch)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        let _ = r.is_ok()
+        eng.h2_conns[s] = .Some(move c)
+    }
+}
+
+priv fn h2_drain_conn_raw(mut eng: Engine, s: u64) {
+    if s >= eng.h2_conns.len() { return }
+    let taken = std.mem.replace(mut eng.h2_conns[s], .None)
+    if move taken is .Some(c) {
+        c.drain(mut eng.h2_scratch)
+        eng.h2_conns[s] = .Some(move c)
+    }
+}
+
+priv fn h2_recv_next_raw(mut eng: Engine, s: u64, src: [u8], mut at: u64) -> Result<Option<http.H2StreamEvent>, http.H2Error> {
+    if s >= eng.h2_conns.len() { return .Ok(.None) }
+    let taken = std.mem.replace(mut eng.h2_conns[s], .None)
+    if move taken is .Some(c) {
+        let res: Result<Option<http.H2StreamEvent>, http.H2Error> = try {
+            .Ok(c.receive_stream(src, mut at, mut eng.h2_scratch)?)
+        } catch { e => .Err(e) }
+        eng.h2_conns[s] = .Some(move c)
+        res
+    } else {
+        .Ok(.None)
+    }
+}
+
+/// Sends a complete synthetic HTTP/2 response (error / 404 / 405 / 413 / 429 / 502 / 503 / 504) on `stream_id`.
+priv fn h2_send_simple_response(
+    mut eng: Engine,
+    mut tls_rt: TlsRuntime,
+    s: u64,
+    stream_id: u32,
+    status: u16,
+    body: str,
+    extra_hdrs: Vec<(str, str)>,
+    reset_peer_body: bool,
+) needs { std.sys.Net, tls.Tls } {
+    if s >= eng.h2_conns.len() { return }
+    let via_val = h2_via_str(eng)
+    let hdrs: Vec<http.H2Field> = [
+        http.H2Field.new(std.bytes.of_str(":status"), std.bytes.of_str("$status")),
+        http.H2Field.new(std.bytes.of_str("content-type"), std.bytes.of_str("text/plain; charset=utf-8")),
+        http.H2Field.new(std.bytes.of_str("content-length"), std.bytes.of_str("${body.len()}")),
+        http.H2Field.new(std.bytes.of_str("via"), std.bytes.of_str(via_val)),
+    ]
+    for i in 0u64..extra_hdrs.len() {
+        let (k, v) = extra_hdrs[i]
+        hdrs.push(http.H2Field.new(std.bytes.of_str(k), std.bytes.of_str(v)))
+    }
+    let body_bytes = std.bytes.of_str(body)
+    let end_on_hdr = body_bytes.is_empty()
+    let ok = h2_send_headers_raw(mut eng, s, stream_id, move hdrs, end_on_hdr)
+    let ok2 = if ok && !end_on_hdr {
+        h2_send_data_raw(mut eng, s, stream_id, body_bytes, true)
+    } else {
+        ok
+    }
+    if !ok2 {
+        h2_reset_stream(mut eng, s, stream_id, .Internal)
+    } else if reset_peer_body {
+        h2_reset_stream(mut eng, s, stream_id, .NoError)
+    }
+    let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+}
+
+priv fn h2_fail_exchange(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    ex: u64,
+    status: u16,
+    body: str,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    let s = eng.h2_exchanges[ex].conn_slot
+    let sid = eng.h2_exchanges[ex].stream_id
+    eng.h2_exchanges[ex].resp_status = status
+    h2_emit_access_log(mut eng, ex, status, body.len())
+    let sp_opt = std.mem.replace(mut eng.h2_exchanges[ex].active_span, .None)
+    otel_finish_request(mut eng.otel, move sp_opt, status, now)
+    eng.stats.requests_failed = eng.stats.requests_failed + 1u64
+    h2_send_simple_response(mut eng, mut tls_rt, s, sid, status, body, [], false)
+    h2_free_exchange(mut eng, mut poll, ex, false, false, now)
+}
+
+/// Transitions client slot `s` into multiplexed HTTP/2 (`h2` ALPN or `h2c` prior knowledge).
+priv fn h2_open_on_slot(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    s: u64,
+    now: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls } {
+    ensure_h2_conn_slot(mut eng, s)
+    let max_in = if eng.config.limits.max_body_bytes > 0u64 { eng.config.limits.max_body_bytes } else { 1_048_576u64 }
+    let cfg = http.H2Config {
+        mode: .Streaming,
+        max_streams: H2_MAX_STREAMS_PER_CONN,
+        max_body: max_in,
+        max_send_body: H2_MAX_SEND_BODY_CAP,
+        max_buffered: 8_388_608u64,
+        max_send_buffered: 16_777_216u64,
+        initial_stream_window: http.H2_STREAM_WINDOW,
+        connection_window: http.H2_CONNECTION_WINDOW,
+    }
+    let key = h2_random_sip_key()
+    eng.h2_scratch.clear()
+    let conn = http.H2Conn.open_with_key(.Server, cfg, key, mut eng.h2_scratch)
+    eng.h2_conns[s] = .Some(move conn)
+    eng.slots[s].phase = .H2Active
+    eng.slots[s].client_eof = false
+    eng.slots[s].deadline_ms = now + eng.config.limits.idle_timeout_ms
+    eng.stats.h2_connections = eng.stats.h2_connections + 1u64
+    if h2_flush_scratch(mut eng, mut tls_rt, s) == .Failed {
+        close_slot(mut eng, mut poll, mut tls_rt, s, now)
+        return
+    }
+    if !eng.slots[s].c_rx.is_empty() {
+        h2_drive_client_rx(mut eng, mut poll, mut tls_rt, s, now)
+    }
+}
+
+/// Builds the HTTP/1.1 upstream request buffer for `H2Exchange` `ex`.
+priv fn h2_build_upstream_request(mut eng: Engine, ex: u64) {
+    eng.h2_exchanges[ex].u_tx.clear()
+    eng.h2_exchanges[ex].u_tx_sent = 0u64
+    eng.h2_exchanges[ex].u_tx.push_str(eng.h2_exchanges[ex].req_method_str)
+    eng.h2_exchanges[ex].u_tx.push_byte(' ')
+    eng.h2_exchanges[ex].u_tx.push_str(eng.h2_exchanges[ex].req_target)
+    eng.h2_exchanges[ex].u_tx.push_str(" HTTP/1.1\r\n")
+    if !eng.h2_exchanges[ex].req_host.is_empty() {
+        eng.h2_exchanges[ex].u_tx.push_str("Host: ")
+        eng.h2_exchanges[ex].u_tx.push_str(eng.h2_exchanges[ex].req_host)
+        eng.h2_exchanges[ex].u_tx.push_str("\r\n")
+    } else {
+        eng.h2_exchanges[ex].u_tx.push_str("Host: localhost\r\n")
+    }
+    for i in 0u64..eng.h2_exchanges[ex].req_fwd_headers.len() {
+        let ho = eng.h2_exchanges[ex].req_fwd_headers.get_view(i)
+        if ho is .Some(item) {
+            if h1.is_valid_header_name_str(item.name) && h1.is_valid_header_value_str(item.value) {
+                eng.h2_exchanges[ex].u_tx.push_str(item.name)
+                eng.h2_exchanges[ex].u_tx.push_str(": ")
+                eng.h2_exchanges[ex].u_tx.push_str(item.value)
+                eng.h2_exchanges[ex].u_tx.push_str("\r\n")
+            }
+        }
+    }
+    let body_len = eng.h2_exchanges[ex].req_body.len()
+    if body_len > 0u64 || eng.h2_exchanges[ex].req_has_body {
+        eng.h2_exchanges[ex].u_tx.push_str("Content-Length: ")
+        eng.h2_exchanges[ex].u_tx.push_u64(body_len)
+        eng.h2_exchanges[ex].u_tx.push_str("\r\n")
+    }
+    eng.h2_exchanges[ex].u_tx.push_str("Connection: keep-alive\r\n\r\n")
+    if body_len > 0u64 {
+        eng.h2_exchanges[ex].u_tx.push_bytes(eng.h2_exchanges[ex].req_body.view_of())
+    }
+}
+
+priv fn h2_handle_upstream_failure(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    ex: u64,
+    err: proxy.UpstreamError,
+    now: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    let failed_bidx = eng.h2_exchanges[ex].backend_idx
+    h2_release_exchange_resources(mut eng, mut poll, ex, false, now)
+    let pidx = eng.h2_exchanges[ex].pool_idx.to_u64()
+    if eng.h2_exchanges[ex].upstream_gen != eng.config_gen || pidx >= eng.pools.len() {
+        h2_fail_exchange(mut eng, mut poll, mut tls_rt, ex, err.http_status(), "upstream gateway error\n", now)
+        return
+    }
+    if err != .StaleConnection {
+        eng.pools[pidx].release_err(failed_bidx, now)
+    } else if eng.pools[pidx].backends[failed_bidx.to_u64()].active_conns > 0u32 {
+        eng.pools[pidx].backends[failed_bidx.to_u64()].active_conns =
+            eng.pools[pidx].backends[failed_bidx.to_u64()].active_conns - 1u32
+    }
+    let can_retry = eng.pools[pidx].should_retry(
+        eng.h2_exchanges[ex].req_method,
+        err,
+        eng.h2_exchanges[ex].attempt,
+        MAX_UPSTREAM_ATTEMPTS,
+    )
+    if can_retry {
+        eng.stats.upstream_retries = eng.stats.upstream_retries + 1u64
+        let exclude: Option<u32> = if err == .StaleConnection && eng.pools[pidx].backends.len() == 1u64 {
+            .None
+        } else {
+            .Some(failed_bidx)
+        }
+        h2_start_upstream_attempt(mut eng, mut poll, mut tls_rt, ex, exclude, now)
+    } else {
+        h2_fail_exchange(mut eng, mut poll, mut tls_rt, ex, err.http_status(), "upstream gateway error\n", now)
+    }
+}
+
+priv fn h2_start_upstream_attempt(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    ex: u64,
+    exclude: Option<u32>,
+    now: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    eng.h2_exchanges[ex].u_rx.clear()
+    eng.h2_exchanges[ex].resp_any_bytes = false
+    eng.h2_exchanges[ex].resp_interim_count = 0u32
+    eng.h2_exchanges[ex].req_start_ns = eng.tick_ns
+
+    let pidx = eng.h2_exchanges[ex].pool_idx.to_u64()
+    if eng.h2_exchanges[ex].upstream_gen != eng.config_gen || pidx >= eng.pools.len() {
+        h2_fail_exchange(mut eng, mut poll, mut tls_rt, ex, 503u16, "upstream pool reloaded\n", now)
+        return
+    }
+    let picked = eng.pools[pidx].pick(now, exclude)
+    let .Some(bidx) = picked else {
+        h2_fail_exchange(mut eng, mut poll, mut tls_rt, ex, 503u16, "no healthy upstream backend\n", now)
+        return
+    }
+    eng.h2_exchanges[ex].backend_idx = bidx
+    eng.h2_exchanges[ex].attempt = eng.h2_exchanges[ex].attempt + 1u32
+
+    let idle_ttl = eng.pools[pidx].idle_timeout_ms
+    if eng.idle_pool.take(mut poll, eng.h2_exchanges[ex].pool_idx, bidx, now, idle_ttl) is .Some(reused_fd) {
+        eng.h2_exchanges[ex].upstream_fd = reused_fd
+        eng.h2_exchanges[ex].u_interest = INTEREST_R
+        set_up_fd_owner(mut eng, reused_fd, h2_owner_tag(ex))
+        eng.h2_exchanges[ex].reused_conn = true
+        h2_build_upstream_request(mut eng, ex)
+        eng.h2_exchanges[ex].phase = .SendUpstream
+        eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.upstream_header_timeout_ms
+        h2_drive_send_upstream(mut eng, mut poll, mut tls_rt, ex, now)
+        h2_sync_exchange_upstream(mut eng, mut poll, ex)
+        return
+    }
+
+    eng.h2_exchanges[ex].reused_conn = false
+    let backend_addr = match eng.pools[pidx].backends[bidx.to_u64()].addr {
+        .Tcp { addr } => proxy.BackendAddr.Tcp { addr }
+        .Unix { path } => proxy.BackendAddr.Unix { path: path.clone() }
+    }
+    match move backend_addr {
+        .Tcp { addr } => {
+            let started = try std.sys.Net.connect_start(addr)
+            match move started {
+                .Ok(.Connected { fd }) => {
+                    let ufd = std.os.into_raw(move fd)
+                    eng.h2_exchanges[ex].upstream_fd = ufd
+                    eng.h2_exchanges[ex].u_interest = INTEREST_NONE
+                    set_up_fd_owner(mut eng, ufd, h2_owner_tag(ex))
+                    h2_build_upstream_request(mut eng, ex)
+                    eng.h2_exchanges[ex].phase = .SendUpstream
+                    eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.upstream_header_timeout_ms
+                    h2_drive_send_upstream(mut eng, mut poll, mut tls_rt, ex, now)
+                    h2_sync_exchange_upstream(mut eng, mut poll, ex)
+                }
+                .Ok(.InProgress { fd }) => {
+                    let ufd = std.os.into_raw(move fd)
+                    eng.h2_exchanges[ex].upstream_fd = ufd
+                    eng.h2_exchanges[ex].u_interest = INTEREST_NONE
+                    set_up_fd_owner(mut eng, ufd, h2_owner_tag(ex))
+                    h2_build_upstream_request(mut eng, ex)
+                    eng.h2_exchanges[ex].phase = .ConnectUpstream
+                    eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.upstream_connect_timeout_ms
+                    h2_sync_exchange_upstream(mut eng, mut poll, ex)
+                }
+                .Err(_) => h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, .ConnectFailed, now)
+            }
+        }
+        .Unix { path } => {
+            let connected = try std.sys.Unix.connect(path)
+            match move connected {
+                .Ok(fd) => {
+                    let nb = try std.sys.Net.set_nonblocking(fd, true)
+                    if nb.is_err() {
+                        std.sys.Net.close_quiet(move fd)
+                        h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, .ConnectFailed, now)
+                        return
+                    }
+                    let ufd = std.os.into_raw(move fd)
+                    eng.h2_exchanges[ex].upstream_fd = ufd
+                    eng.h2_exchanges[ex].u_interest = INTEREST_NONE
+                    set_up_fd_owner(mut eng, ufd, h2_owner_tag(ex))
+                    h2_build_upstream_request(mut eng, ex)
+                    eng.h2_exchanges[ex].phase = .SendUpstream
+                    eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.upstream_header_timeout_ms
+                    h2_drive_send_upstream(mut eng, mut poll, mut tls_rt, ex, now)
+                    h2_sync_exchange_upstream(mut eng, mut poll, ex)
+                }
+                .Err(_) => h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, .ConnectFailed, now)
+            }
+        }
+    }
+}
+
+priv fn h2_drive_send_upstream(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    ex: u64,
+    now: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    if eng.h2_exchanges[ex].u_tx_sent < eng.h2_exchanges[ex].u_tx.len() {
+        match flush_buf_from(eng.h2_exchanges[ex].upstream_fd, eng.h2_exchanges[ex].u_tx, eng.h2_exchanges[ex].u_tx_sent) {
+            .Moved { bytes } => {
+                eng.h2_exchanges[ex].u_tx_sent = eng.h2_exchanges[ex].u_tx_sent + bytes
+                if eng.h2_exchanges[ex].u_tx_sent < eng.h2_exchanges[ex].u_tx.len() {
+                    return
+                }
+            }
+            .Blocked => return
+            .Ended | .Failed => {
+                let early = recv_some(eng.h2_exchanges[ex].upstream_fd, mut eng.h2_exchanges[ex].u_rx, IO_CHUNK_BYTES)
+                if early is .Moved { bytes: _ } {
+                    eng.h2_exchanges[ex].resp_any_bytes = true
+                    h2_try_parse_response(mut eng, mut poll, mut tls_rt, ex, now)
+                    if eng.h2_exchanges[ex].phase != .SendUpstream { return }
+                }
+                let err: proxy.UpstreamError = if eng.h2_exchanges[ex].reused_conn { .StaleConnection } else { .ConnectFailed }
+                h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, err, now)
+                return
+            }
+        }
+    }
+    eng.h2_exchanges[ex].phase = .ReadRespHead
+    eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.upstream_header_timeout_ms
+}
+
+priv fn h2_finish_exchange(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    ex: u64,
+    pool_upstream: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    let s = eng.h2_exchanges[ex].conn_slot
+    if eng.h2_exchanges[ex].upstream_fd >= 0i32 && eng.h2_exchanges[ex].upstream_gen == eng.config_gen {
+        let pidx = eng.h2_exchanges[ex].pool_idx.to_u64()
+        if pidx < eng.pools.len() {
+            let elapsed_ns = if eng.tick_ns >= eng.h2_exchanges[ex].req_start_ns {
+                eng.tick_ns - eng.h2_exchanges[ex].req_start_ns
+            } else {
+                0u64
+            }
+            eng.pools[pidx].release_ok(eng.h2_exchanges[ex].backend_idx, elapsed_ns / 1000u64)
+        }
+    }
+    h2_emit_access_log(mut eng, ex, eng.h2_exchanges[ex].resp_status, eng.h2_exchanges[ex].resp_bytes_sent)
+    let sp_opt = std.mem.replace(mut eng.h2_exchanges[ex].active_span, .None)
+    otel_finish_request(mut eng.otel, move sp_opt, eng.h2_exchanges[ex].resp_status, now)
+    eng.stats.requests_completed = eng.stats.requests_completed + 1u64
+    eng.stats.h2_streams_completed = eng.stats.h2_streams_completed + 1u64
+    h2_free_exchange(mut eng, mut poll, ex, pool_upstream, false, now)
+    if s < eng.slots.len() && eng.slots[s].phase == .H2Active {
+        eng.slots[s].deadline_ms = now + eng.config.limits.idle_timeout_ms
+        if eng.slots[s].client_eof && h2_conn_active_streams(eng, s) == 0u64 {
+            if !client_has_pending_tx(eng, s) {
+                close_slot(mut eng, mut poll, mut tls_rt, s, now)
+            } else {
+                eng.slots[s].phase = .FlushAndClose
+            }
+        } else {
+            sync_interests(mut eng, mut poll, s)
+        }
+    }
+}
+
+priv fn h2_send_data_chunk(
+    mut eng: Engine,
+    mut tls_rt: TlsRuntime,
+    s: u64,
+    stream_id: u32,
+    data: [u8],
+    end_stream: bool,
+) -> bool needs { std.sys.Net, tls.Tls } {
+    if !h2_send_data_raw(mut eng, s, stream_id, data, end_stream) { return false }
+    h2_flush_scratch(mut eng, mut tls_rt, s) != .Failed
+}
+
+priv fn h2_drive_send_file(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    ex: u64,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    let s = eng.h2_exchanges[ex].conn_slot
+    let sid = eng.h2_exchanges[ex].stream_id
+    if s >= eng.slots.len() || eng.slots[s].phase != .H2Active {
+        h2_free_exchange(mut eng, mut poll, ex, false, false, now)
+        return
+    }
+    let steps = 0u32
+    let chunk_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    while steps < MAX_RELAY_DRAIN_STEPS {
+        if h2_stream_send_backpressured(eng, s, sid) {
+            break
+        }
+        chunk_buf.clear()
+        match read_file_chunk_into(mut eng.h2_exchanges[ex].file_stream, mut chunk_buf) {
+            .Moved { bytes } => {
+                steps = steps + 1u32
+                let done = eng.h2_exchanges[ex].file_stream.remaining == 0u64
+                if !h2_send_data_chunk(mut eng, mut tls_rt, s, sid, chunk_buf.view_of(), done) {
+                    close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                    return
+                }
+                eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.body_timeout_ms
+                let _ = bytes
+                if done {
+                    h2_finish_exchange(mut eng, mut poll, mut tls_rt, ex, false, now)
+                    return
+                }
+            }
+            .Blocked => break
+            .Ended => {
+                let _ = h2_send_data_chunk(mut eng, mut tls_rt, s, sid, chunk_buf.view_of(), true)
+                h2_finish_exchange(mut eng, mut poll, mut tls_rt, ex, false, now)
+                return
+            }
+            .Failed => {
+                h2_reset_stream(mut eng, s, sid, .Internal)
+                let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+                h2_free_exchange(mut eng, mut poll, ex, false, false, now)
+                return
+            }
+        }
+    }
+    sync_interests(mut eng, mut poll, s)
+}
+
+priv fn h2_advance_resp_body(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    ex: u64,
+    upstream_eof: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    let s = eng.h2_exchanges[ex].conn_slot
+    let sid = eng.h2_exchanges[ex].stream_id
+    if s >= eng.slots.len() || eng.slots[s].phase != .H2Active {
+        h2_free_exchange(mut eng, mut poll, ex, false, false, now)
+        return
+    }
+    match eng.h2_exchanges[ex].resp_relay {
+        .None => {
+            let can_pool = eng.h2_exchanges[ex].resp_keep_alive
+                && eng.h2_exchanges[ex].u_rx.is_empty()
+                && eng.h2_exchanges[ex].u_tx_sent >= eng.h2_exchanges[ex].u_tx.len()
+            h2_finish_exchange(mut eng, mut poll, mut tls_rt, ex, can_pool, now)
+        }
+        .Fixed { remaining } => {
+            let avail = eng.h2_exchanges[ex].u_rx.len()
+            let take = if avail < remaining { avail } else { remaining }
+            let left = remaining - take
+            let done = left == 0u64
+            if take > 0u64 || done {
+                let chunk = std.bytes.Bytes.with_capacity(take)
+                if take > 0u64 {
+                    chunk.push_bytes(eng.h2_exchanges[ex].u_rx.view_of()[0..take])
+                    consume_bytes(mut eng.h2_exchanges[ex].u_rx, take)
+                }
+                eng.h2_exchanges[ex].resp_bytes_sent = eng.h2_exchanges[ex].resp_bytes_sent + take
+                eng.h2_exchanges[ex].resp_relay = .Fixed { remaining: left }
+                if !h2_send_data_chunk(mut eng, mut tls_rt, s, sid, chunk.view_of(), done) {
+                    close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                    return
+                }
+            }
+            if done {
+                let can_pool = eng.h2_exchanges[ex].resp_keep_alive
+                    && eng.h2_exchanges[ex].u_rx.is_empty()
+                    && eng.h2_exchanges[ex].u_tx_sent >= eng.h2_exchanges[ex].u_tx.len()
+                h2_finish_exchange(mut eng, mut poll, mut tls_rt, ex, can_pool, now)
+            } else if upstream_eof {
+                // Upstream truncated fixed-length response: reset stream and blame backend.
+                h2_reset_stream(mut eng, s, sid, .Internal)
+                let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+                eng.stats.h2_streams_reset = eng.stats.h2_streams_reset + 1u64
+                h2_free_exchange(mut eng, mut poll, ex, false, true, now)
+            }
+        }
+        .Chunked => {
+            loop {
+                let slice = eng.h2_exchanges[ex].u_rx.view_of()
+                let step = eng.h2_exchanges[ex].resp_chunk_dec.decode(slice)
+                match step {
+                    .Data { span, consumed } => {
+                        let clen = span.len()
+                        let chunk = std.bytes.Bytes.with_capacity(clen)
+                        chunk.push_bytes(span.slice(slice))
+                        consume_bytes(mut eng.h2_exchanges[ex].u_rx, consumed)
+                        eng.h2_exchanges[ex].resp_bytes_sent = eng.h2_exchanges[ex].resp_bytes_sent + clen
+                        if !h2_send_data_chunk(mut eng, mut tls_rt, s, sid, chunk.view_of(), false) {
+                            close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                            return
+                        }
+                        continue
+                    }
+                    .Progress { consumed } => {
+                        consume_bytes(mut eng.h2_exchanges[ex].u_rx, consumed)
+                        continue
+                    }
+                    .NeedMore => {
+                        if upstream_eof {
+                            h2_reset_stream(mut eng, s, sid, .Internal)
+                            let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+                            eng.stats.h2_streams_reset = eng.stats.h2_streams_reset + 1u64
+                            h2_free_exchange(mut eng, mut poll, ex, false, true, now)
+                            return
+                        }
+                        break
+                    }
+                    .Done { consumed } => {
+                        consume_bytes(mut eng.h2_exchanges[ex].u_rx, consumed)
+                        let empty_b: [u8] = []
+                        if !h2_send_data_chunk(mut eng, mut tls_rt, s, sid, empty_b, true) {
+                            close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                            return
+                        }
+                        let can_pool = eng.h2_exchanges[ex].resp_keep_alive
+                            && eng.h2_exchanges[ex].u_rx.is_empty()
+                            && eng.h2_exchanges[ex].u_tx_sent >= eng.h2_exchanges[ex].u_tx.len()
+                        h2_finish_exchange(mut eng, mut poll, mut tls_rt, ex, can_pool, now)
+                        return
+                    }
+                    .Error { err: _ } => {
+                        h2_reset_stream(mut eng, s, sid, .Internal)
+                        let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+                        eng.stats.h2_streams_reset = eng.stats.h2_streams_reset + 1u64
+                        h2_free_exchange(mut eng, mut poll, ex, false, true, now)
+                        return
+                    }
+                }
+            }
+        }
+        .UntilEof => {
+            let avail = eng.h2_exchanges[ex].u_rx.len()
+            if avail > 0u64 || upstream_eof {
+                let chunk = std.bytes.Bytes.with_capacity(avail)
+                if avail > 0u64 {
+                    chunk.push_bytes(eng.h2_exchanges[ex].u_rx.view_of())
+                    eng.h2_exchanges[ex].u_rx.clear()
+                    eng.h2_exchanges[ex].resp_bytes_sent = eng.h2_exchanges[ex].resp_bytes_sent + avail
+                }
+                if !h2_send_data_chunk(mut eng, mut tls_rt, s, sid, chunk.view_of(), upstream_eof) {
+                    close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                    return
+                }
+            }
+            if upstream_eof {
+                h2_finish_exchange(mut eng, mut poll, mut tls_rt, ex, false, now)
+            }
+        }
+    }
+}
+
+priv fn h2_try_parse_response(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    ex: u64,
+    now: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    let s = eng.h2_exchanges[ex].conn_slot
+    let sid = eng.h2_exchanges[ex].stream_id
+    if s >= eng.slots.len() || eng.slots[s].phase != .H2Active {
+        h2_free_exchange(mut eng, mut poll, ex, false, false, now)
+        return
+    }
+    loop {
+        let parsed = h1.parse_response_head_into(
+            eng.h2_exchanges[ex].u_rx.view_of(),
+            eng.h2_exchanges[ex].req_method,
+            eng.config.limits.h1,
+            mut eng.scratch_headers,
+        )
+        match parsed {
+            .Incomplete => return
+            .Error { err: _ } => {
+                h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, .BadResponse, now)
+                return
+            }
+            .Complete { meta } => {
+                let wire = eng.h2_exchanges[ex].u_rx.view_of()
+                if meta.status >= 100u16 && meta.status < 200u16 {
+                    if meta.status == 101u16 {
+                        h2_fail_exchange(mut eng, mut poll, mut tls_rt, ex, 502u16, "HTTP/1.1 upgrade unsupported on HTTP/2 stream\n", now)
+                        return
+                    }
+                    eng.h2_exchanges[ex].resp_interim_count = eng.h2_exchanges[ex].resp_interim_count + 1u32
+                    if eng.h2_exchanges[ex].resp_interim_count > MAX_INTERIM_RESPONSES {
+                        h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, .BadResponse, now)
+                        return
+                    }
+                    if meta.status == 100u16 {
+                        h2_send_continue_raw(mut eng, s, sid)
+                        let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+                    }
+                    consume_bytes(mut eng.h2_exchanges[ex].u_rx, meta.head_len)
+                    continue
+                }
+
+                let pidx = eng.h2_exchanges[ex].pool_idx.to_u64()
+                let same_gen = eng.h2_exchanges[ex].upstream_gen == eng.config_gen
+                let upstream_allow_reproxy = same_gen && pidx < eng.pools.len() && eng.pools[pidx].allow_reproxy
+
+                if meta.has_reproxy {
+                    let decision = proxy.evaluate_reproxy(
+                        eng.reproxy,
+                        eng.scratch_headers,
+                        wire,
+                        upstream_allow_reproxy,
+                        0u32,
+                    )
+                    match move decision {
+                        .Denied { reason: _ } => {
+                            if same_gen && pidx < eng.pools.len() {
+                                let elapsed_ns = if eng.tick_ns >= eng.h2_exchanges[ex].req_start_ns { eng.tick_ns - eng.h2_exchanges[ex].req_start_ns } else { 0u64 }
+                                eng.pools[pidx].release_ok(eng.h2_exchanges[ex].backend_idx, elapsed_ns / 1000u64)
+                            }
+                            h2_fail_exchange(mut eng, mut poll, mut tls_rt, ex, 502u16, "reproxy policy denied\n", now)
+                            return
+                        }
+                        .File { mount_root, relative_path: _, full_path } => {
+                            let no_extra = eng.h2_exchanges[ex].u_rx.len() == meta.head_len
+                            let can_pool = meta.keep_alive
+                                && no_extra
+                                && eng.h2_exchanges[ex].u_tx_sent >= eng.h2_exchanges[ex].u_tx.len()
+                                && (meta.framing == .None || meta.framing == .ContentLength { len: 0u64 })
+                            if same_gen && pidx < eng.pools.len() {
+                                let elapsed_ns = if eng.tick_ns >= eng.h2_exchanges[ex].req_start_ns { eng.tick_ns - eng.h2_exchanges[ex].req_start_ns } else { 0u64 }
+                                eng.pools[pidx].release_ok(eng.h2_exchanges[ex].backend_idx, elapsed_ns / 1000u64)
+                            }
+                            h2_release_exchange_resources(mut eng, mut poll, ex, can_pool, now)
+                            eng.h2_exchanges[ex].u_rx.clear()
+                            let range_opt: Option<[u8]> = if eng.h2_exchanges[ex].req_range_hdr.is_empty() {
+                                .None
+                            } else {
+                                .Some(std.bytes.of_str(eng.h2_exchanges[ex].req_range_hdr))
+                            }
+                            match open_reproxy_file_meta(mount_root, full_path, range_opt) {
+                                .Ready { status, content_type, content_range, stream } => {
+                                    eng.stats.reproxy_files_served = eng.stats.reproxy_files_served + 1u64
+                                    eng.h2_exchanges[ex].reproxy_kind = "file"
+                                    eng.h2_exchanges[ex].resp_status = status
+                                    eng.h2_exchanges[ex].resp_bytes_sent = stream.remaining
+                                    let is_head = eng.h2_exchanges[ex].req_method == .Head
+                                    let end_on_hdr = is_head || stream.remaining == 0u64
+                                    let fhdrs: Vec<http.H2Field> = [
+                                        http.H2Field.new(std.bytes.of_str(":status"), std.bytes.of_str("$status")),
+                                        http.H2Field.new(std.bytes.of_str("content-type"), std.bytes.of_str(content_type)),
+                                        http.H2Field.new(std.bytes.of_str("accept-ranges"), std.bytes.of_str("bytes")),
+                                        http.H2Field.new(std.bytes.of_str("content-length"), std.bytes.of_str("${stream.remaining}")),
+                                        http.H2Field.new(std.bytes.of_str("via"), std.bytes.of_str(h2_via_str(eng))),
+                                    ]
+                                    if !content_range.is_empty() {
+                                        fhdrs.push(http.H2Field.new(std.bytes.of_str("content-range"), std.bytes.of_str(content_range)))
+                                    }
+                                    let send_ok = h2_send_headers_raw(mut eng, s, sid, move fhdrs, end_on_hdr)
+                                    if !send_ok || h2_flush_scratch(mut eng, mut tls_rt, s) == .Failed {
+                                        close_raw_file(stream.fd)
+                                        close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                                        return
+                                    }
+                                    if end_on_hdr {
+                                        close_raw_file(stream.fd)
+                                        h2_finish_exchange(mut eng, mut poll, mut tls_rt, ex, false, now)
+                                    } else {
+                                        eng.h2_exchanges[ex].file_stream = stream
+                                        eng.h2_exchanges[ex].has_file = true
+                                        eng.h2_exchanges[ex].phase = .SendFile
+                                        eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.body_timeout_ms
+                                        h2_drive_send_file(mut eng, mut poll, mut tls_rt, ex, now)
+                                    }
+                                }
+                                .Error { status, body, content_range } => {
+                                    let extras: Vec<(str, str)> = if !content_range.is_empty() {
+                                        [("content-range", content_range)]
+                                    } else {
+                                        []
+                                    }
+                                    eng.h2_exchanges[ex].resp_status = status
+                                    h2_emit_access_log(mut eng, ex, status, body.len())
+                                    h2_send_simple_response(mut eng, mut tls_rt, s, sid, status, body, extras, false)
+                                    h2_free_exchange(mut eng, mut poll, ex, false, false, now)
+                                }
+                            }
+                            return
+                        }
+                        .Url { .. } | .None => ()
+                    }
+                }
+
+                // Standard HTTP/1.1 upstream response -> HTTP/2 HEADERS + streaming DATA.
+                eng.h2_exchanges[ex].resp_status = meta.status
+                eng.h2_exchanges[ex].resp_keep_alive = meta.keep_alive
+                let has_body = match meta.framing {
+                    .None => false
+                    .ContentLength { len } => len > 0u64
+                    .Chunked | .UntilEof => true
+                }
+                let fields: Vec<http.H2Field> = [
+                    http.H2Field.new(std.bytes.of_str(":status"), std.bytes.of_str("${meta.status}")),
+                ]
+                let resp_opts = h1.ForwardOptions {
+                    keep_alive: false,
+                    preserve_upgrade: false,
+                    strip_reproxy: true,
+                    strip_forwarded: false,
+                    strip_content_length: false,
+                    check_connection_nominated: meta.has_custom_connection,
+                    emit_framing: .None,
+                }
+                for hi in 0u64..eng.scratch_headers.len() {
+                    let h = eng.scratch_headers[hi]
+                    let n_b = h.name.slice(wire)
+                    if h2_is_forbidden_resp_header(n_b) { continue }
+                    if h1.should_strip_header(eng.scratch_headers, wire, n_b, resp_opts) { continue }
+                    let low = h2_lowercase_bytes(n_b)
+                    fields.push(http.H2Field.new(low.view_of(), h.value.slice(wire)))
+                }
+                fields.push(http.H2Field.new(std.bytes.of_str("via"), std.bytes.of_str(h2_via_str(eng))))
+
+                let sent_ok = h2_send_headers_raw(mut eng, s, sid, move fields, !has_body)
+                if !sent_ok || h2_flush_scratch(mut eng, mut tls_rt, s) == .Failed {
+                    close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                    return
+                }
+                consume_bytes(mut eng.h2_exchanges[ex].u_rx, meta.head_len)
+                match meta.framing {
+                    .None => {
+                        eng.h2_exchanges[ex].resp_relay = .None
+                        let can_pool = meta.keep_alive
+                            && eng.h2_exchanges[ex].u_rx.is_empty()
+                            && eng.h2_exchanges[ex].u_tx_sent >= eng.h2_exchanges[ex].u_tx.len()
+                        h2_finish_exchange(mut eng, mut poll, mut tls_rt, ex, can_pool, now)
+                    }
+                    .ContentLength { len } => {
+                        if len == 0u64 {
+                            eng.h2_exchanges[ex].resp_relay = .None
+                            let can_pool = meta.keep_alive
+                                && eng.h2_exchanges[ex].u_rx.is_empty()
+                                && eng.h2_exchanges[ex].u_tx_sent >= eng.h2_exchanges[ex].u_tx.len()
+                            h2_finish_exchange(mut eng, mut poll, mut tls_rt, ex, can_pool, now)
+                        } else {
+                            eng.h2_exchanges[ex].resp_relay = .Fixed { remaining: len }
+                            eng.h2_exchanges[ex].phase = .RelayRespBody
+                            eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.body_timeout_ms
+                            h2_advance_resp_body(mut eng, mut poll, mut tls_rt, ex, false, now)
+                        }
+                    }
+                    .Chunked => {
+                        eng.h2_exchanges[ex].resp_chunk_dec = h1.ChunkDecoder.new_response(eng.config.limits.h1)
+                        eng.h2_exchanges[ex].resp_relay = .Chunked
+                        eng.h2_exchanges[ex].phase = .RelayRespBody
+                        eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.body_timeout_ms
+                        h2_advance_resp_body(mut eng, mut poll, mut tls_rt, ex, false, now)
+                    }
+                    .UntilEof => {
+                        eng.h2_exchanges[ex].resp_relay = .UntilEof
+                        eng.h2_exchanges[ex].phase = .RelayRespBody
+                        eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.body_timeout_ms
+                        h2_advance_resp_body(mut eng, mut poll, mut tls_rt, ex, false, now)
+                    }
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn h2_handle_inbound_headers(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    s: u64,
+    stream_id: u32,
+    headers: Vec<http.H2Field>,
+    end_stream: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    let method_str = ""
+    let scheme_str = if eng.slots[s].is_tls { "https" } else { "http" }
+    let authority_str = ""
+    let host_hdr_str = ""
+    let path_str = ""
+    let range_str = ""
+    let traceparent_str = ""
+    let cookie_joined = std.bytes.Bytes.new()
+    let fwd_hdrs: Vec<h1.OwnedHeader> = []
+    let trusted_peer = eng.slots[s].trusted_peer
+
+    for i in 0u64..headers.len() {
+        let nb = headers[i].name.view_of()
+        let vb = headers[i].value.view_of()
+        if std.bytes.eq(nb, std.bytes.of_str(":method")) {
+            method_str = std.bytes.to_str(vb) ?? ""
+        } else if std.bytes.eq(nb, std.bytes.of_str(":scheme")) {
+            scheme_str = std.bytes.to_str(vb) ?? scheme_str
+        } else if std.bytes.eq(nb, std.bytes.of_str(":authority")) {
+            authority_str = std.bytes.to_str(vb) ?? ""
+        } else if std.bytes.eq(nb, std.bytes.of_str(":path")) {
+            path_str = std.bytes.to_str(vb) ?? ""
+        } else if !nb.is_empty() && nb[0u64] == ':' {
+            // Skip any other pseudo-header
+            continue
+        } else if std.bytes.eq(nb, std.bytes.of_str("host")) {
+            host_hdr_str = std.bytes.to_str(vb) ?? ""
+        } else if std.bytes.eq(nb, std.bytes.of_str("via")) {
+            if h2_has_via_pseudonym_str(vb, eng.config.pseudonym) {
+                eng.stats.requests_failed = eng.stats.requests_failed + 1u64
+                h2_send_simple_response(mut eng, mut tls_rt, s, stream_id, 508u16, "proxy forwarding loop detected\n", [], !end_stream)
+                return
+            }
+            let v_s = std.bytes.to_str(vb) ?? ""
+            fwd_hdrs.push(h1.OwnedHeader.new("Via", move v_s))
+        } else if std.bytes.eq(nb, std.bytes.of_str("cookie")) {
+            // RFC 9113 §8.2.3: concatenate multiple cookie header fields with "; " when forwarding to HTTP/1.1.
+            if !cookie_joined.is_empty() { cookie_joined.push_str("; ") }
+            cookie_joined.push_bytes(vb)
+        } else if h2_is_forbidden_resp_header(nb)
+            || std.bytes.eq(nb, std.bytes.of_str("content-length"))
+            || std.bytes.eq(nb, std.bytes.of_str("te"))
+        {
+            continue
+        } else if !trusted_peer && h1.is_forwarded_header_name(nb) {
+            continue
+        } else {
+            if std.bytes.eq(nb, std.bytes.of_str("range")) {
+                range_str = std.bytes.to_str(vb) ?? ""
+            } else if std.bytes.eq(nb, std.bytes.of_str("traceparent")) {
+                traceparent_str = std.bytes.to_str(vb) ?? ""
+            }
+            let nk = std.bytes.to_str(nb) ?? ""
+            let nv = std.bytes.to_str(vb) ?? ""
+            if !nk.is_empty() {
+                fwd_hdrs.push(h1.OwnedHeader.new(move nk, move nv))
+            }
+        }
+    }
+
+    if !cookie_joined.is_empty() {
+        let cs = std.bytes.to_str(cookie_joined.view_of()) ?? ""
+        if !cs.is_empty() {
+            fwd_hdrs.push(h1.OwnedHeader.new("Cookie", move cs))
+        }
+    }
+
+    let eff_host = if !authority_str.is_empty() { authority_str } else { host_hdr_str }
+    let req_method = h1.Method.from_bytes(std.bytes.of_str(method_str))
+    if req_method == .Connect {
+        eng.stats.requests_failed = eng.stats.requests_failed + 1u64
+        h2_send_simple_response(mut eng, mut tls_rt, s, stream_id, 405u16, "CONNECT method not allowed\n", [("allow", "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS")], !end_stream)
+        return
+    }
+
+    let host_bytes = std.bytes.of_str(eff_host)
+    let target_bytes = std.bytes.of_str(path_str)
+    let matched = eng.router.resolve_ref(host_bytes, target_bytes)
+    let (pool_idx, strip_prefix, prefix_len, pq_span, path_end, is_asterisk) = match matched {
+        .Matched { route_idx: _, pool_idx, strip_prefix, prefix_len, pq_span, path_end, is_asterisk } =>
+            (pool_idx, strip_prefix, prefix_len, pq_span, path_end, is_asterisk)
+        .NotFound => {
+            eng.stats.requests_failed = eng.stats.requests_failed + 1u64
+            h2_send_simple_response(mut eng, mut tls_rt, s, stream_id, 404u16, "no matching route\n", [], !end_stream)
+            return
+        }
+        .BadTarget => {
+            eng.stats.requests_failed = eng.stats.requests_failed + 1u64
+            h2_send_simple_response(mut eng, mut tls_rt, s, stream_id, 400u16, "invalid request target\n", [], !end_stream)
+            return
+        }
+    }
+
+    if eng.rl_rps > 0u64 && !try_consume_rate_limit(mut eng, now) {
+        eng.stats.requests_failed = eng.stats.requests_failed + 1u64
+        eng.stats.requests_rate_limited = eng.stats.requests_rate_limited + 1u64
+        let rl_extras: Vec<(str, str)> = [
+            ("retry-after", "1"),
+            ("x-ratelimit-limit", "${eng.rl_burst}"),
+            ("x-ratelimit-remaining", "0"),
+        ]
+        h2_send_simple_response(mut eng, mut tls_rt, s, stream_id, 429u16, "rate limit exceeded\n", rl_extras, !end_stream)
+        return
+    }
+
+    let .Some(ex) = alloc_h2_exchange(mut eng) else {
+        eng.stats.requests_failed = eng.stats.requests_failed + 1u64
+        h2_send_simple_response(mut eng, mut tls_rt, s, stream_id, 503u16, "max concurrent streams reached\n", [], !end_stream)
+        return
+    }
+
+    // Rewrite target if strip_prefix is active.
+    let rewritten = if is_asterisk {
+        "*"
+    } else if strip_prefix && prefix_len > 0u64 && pq_span.start + prefix_len <= path_end {
+        let rem_len = path_end - (pq_span.start + prefix_len)
+        let q_len = pq_span.end - path_end
+        let tb = std.bytes.Bytes.with_capacity(rem_len + q_len + 1u64)
+        if rem_len == 0u64 {
+            tb.push_byte('/')
+        } else {
+            tb.push_bytes(target_bytes[(pq_span.start + prefix_len)..path_end])
+        }
+        if q_len > 0u64 {
+            tb.push_bytes(target_bytes[path_end..pq_span.end])
+        }
+        std.bytes.to_str(tb.view_of()) ?? "/"
+    } else {
+        std.bytes.to_str(pq_span.slice(target_bytes)) ?? "/"
+    }
+
+    // Inject proxy forwarding + Via headers.
+    let peer_ip = eng.slots[s].peer_ip_str.clone()
+    if !peer_ip.is_empty() {
+        fwd_hdrs.push(h1.OwnedHeader.new("X-Forwarded-For", peer_ip.clone()))
+    }
+    fwd_hdrs.push(h1.OwnedHeader.new("X-Forwarded-Proto", scheme_str.clone()))
+    if !eff_host.is_empty() {
+        fwd_hdrs.push(h1.OwnedHeader.new("X-Forwarded-Host", eff_host.clone()))
+    }
+    fwd_hdrs.push(h1.OwnedHeader.new("Via", h2_via_str(eng)))
+
+    let (span, child_tp) = otel_start_request(mut eng.otel, method_str, rewritten, eff_host, eng.slots[s].is_tls, traceparent_str, "")
+    if !child_tp.is_empty() {
+        fwd_hdrs.push(h1.OwnedHeader.new("traceparent", move child_tp))
+    }
+
+    eng.h2_exchanges[ex].conn_slot = s
+    eng.h2_exchanges[ex].stream_id = stream_id
+    eng.h2_exchanges[ex].upstream_fd = -1i32
+    eng.h2_exchanges[ex].u_interest = INTEREST_NONE
+    eng.h2_exchanges[ex].pool_idx = pool_idx
+    eng.h2_exchanges[ex].backend_idx = 0u32
+    eng.h2_exchanges[ex].upstream_gen = eng.config_gen
+    eng.h2_exchanges[ex].attempt = 0u32
+    eng.h2_exchanges[ex].reused_conn = false
+    eng.h2_exchanges[ex].req_method = req_method
+    eng.h2_exchanges[ex].req_method_str = move method_str
+    eng.h2_exchanges[ex].req_target = move rewritten
+    eng.h2_exchanges[ex].req_host = move eff_host
+    eng.h2_exchanges[ex].req_scheme = move scheme_str
+    eng.h2_exchanges[ex].req_range_hdr = move range_str
+    eng.h2_exchanges[ex].req_fwd_headers = move fwd_hdrs
+    eng.h2_exchanges[ex].req_body.clear()
+    eng.h2_exchanges[ex].req_has_body = !end_stream
+    eng.h2_exchanges[ex].resp_status = 0u16
+    eng.h2_exchanges[ex].resp_bytes_sent = 0u64
+    eng.h2_exchanges[ex].reproxy_kind = ""
+    eng.h2_exchanges[ex].exchange_start_ns = eng.tick_ns
+    eng.h2_exchanges[ex].active_span = move span
+
+    if end_stream {
+        eng.h2_exchanges[ex].phase = .ConnectUpstream
+        h2_start_upstream_attempt(mut eng, mut poll, mut tls_rt, ex, .None, now)
+    } else {
+        eng.h2_exchanges[ex].phase = .RecvReqBody
+        eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.body_timeout_ms
+    }
+}
+
+priv fn h2_resume_paused_exchanges(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    s: u64,
+    now: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    for i in 0u64..eng.h2_exchanges.len() {
+        if eng.h2_exchanges[i].phase == .Free || eng.h2_exchanges[i].conn_slot != s { continue }
+        if eng.h2_exchanges[i].phase == .SendFile {
+            h2_drive_send_file(mut eng, mut poll, mut tls_rt, i, now)
+        } else if eng.h2_exchanges[i].phase == .RelayRespBody {
+            h2_sync_exchange_upstream(mut eng, mut poll, i)
+        }
+    }
+}
+
+/// Feeds decrypted / cleartext bytes in `eng.slots[s].c_rx` through `http.H2Conn.receive_stream`.
+priv fn h2_drive_client_rx(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    s: u64,
+    now: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    if s >= eng.h2_conns.len() { return }
+    let at = 0u64
+    let rx_copy = std.bytes.Bytes.with_capacity(eng.slots[s].c_rx.len())
+    rx_copy.push_bytes(eng.slots[s].c_rx.view_of())
+    let src = rx_copy.view_of()
+    let max_body = eng.config.limits.max_body_bytes
+
+    loop {
+        if s >= eng.slots.len() || eng.slots[s].phase != .H2Active { return }
+        let ev_res = h2_recv_next_raw(mut eng, s, src, mut at)
+        if !eng.h2_scratch.is_empty() {
+            if h2_flush_scratch(mut eng, mut tls_rt, s) == .Failed {
+                close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                return
+            }
+        }
+        match move ev_res {
+            .Ok(.Some(.Headers { stream, headers, end_stream })) => {
+                h2_handle_inbound_headers(mut eng, mut poll, mut tls_rt, s, stream, headers, end_stream, now)
+            }
+            .Ok(.Some(.Data { stream, bytes, end_stream })) => {
+                let n = bytes.len()
+                if find_h2_exchange(eng, s, stream) is .Some(ex) {
+                    if eng.h2_exchanges[ex].phase == .RecvReqBody {
+                        if max_body > 0u64 && eng.h2_exchanges[ex].req_body.len() + n > max_body {
+                            eng.stats.requests_failed = eng.stats.requests_failed + 1u64
+                            h2_send_simple_response(mut eng, mut tls_rt, s, stream, 413u16, "request body too large\n", [], !end_stream)
+                            h2_free_exchange(mut eng, mut poll, ex, false, false, now)
+                        } else {
+                            if n > 0u64 {
+                                eng.h2_exchanges[ex].req_body.push_bytes(bytes.view_of())
+                                h2_release_cap_raw(mut eng, s, stream, n)
+                                let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+                                eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.body_timeout_ms
+                            }
+                            if end_stream {
+                                eng.h2_exchanges[ex].phase = .ConnectUpstream
+                                h2_start_upstream_attempt(mut eng, mut poll, mut tls_rt, ex, .None, now)
+                            }
+                        }
+                    }
+                } else if n > 0u64 {
+                    h2_release_cap_raw(mut eng, s, stream, n)
+                    let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+                }
+            }
+            .Ok(.Some(.Trailers { stream, trailers: _ })) => {
+                if find_h2_exchange(eng, s, stream) is .Some(ex) {
+                    if eng.h2_exchanges[ex].phase == .RecvReqBody {
+                        eng.h2_exchanges[ex].phase = .ConnectUpstream
+                        h2_start_upstream_attempt(mut eng, mut poll, mut tls_rt, ex, .None, now)
+                    }
+                }
+            }
+            .Ok(.Some(.Informational { .. })) => ()
+            .Ok(.Some(.Reset { stream, code: _ })) => {
+                eng.stats.h2_streams_reset = eng.stats.h2_streams_reset + 1u64
+                if find_h2_exchange(eng, s, stream) is .Some(ex) {
+                    h2_free_exchange(mut eng, mut poll, ex, false, false, now)
+                }
+            }
+            .Ok(.Some(.GoAway { .. })) => {
+                eng.slots[s].client_eof = true
+            }
+            .Ok(.None) => break
+            .Err(h2_err) => {
+                if h2_err.stream == 0u32 {
+                    // Connection-level protocol/rapid-reset error: flush GOAWAY and close connection.
+                    let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+                    h2_abort_conn_exchanges(mut eng, mut poll, s, now)
+                    eng.slots[s].phase = .FlushAndClose
+                    eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
+                    if !client_has_pending_tx(eng, s) {
+                        close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                    }
+                    return
+                } else {
+                    eng.stats.h2_streams_reset = eng.stats.h2_streams_reset + 1u64
+                    if find_h2_exchange(eng, s, h2_err.stream) is .Some(ex) {
+                        h2_free_exchange(mut eng, mut poll, ex, false, false, now)
+                    }
+                }
+            }
+        }
+    }
+
+    if s < eng.slots.len() && eng.slots[s].phase == .H2Active {
+        if at > 0u64 {
+            consume_bytes(mut eng.slots[s].c_rx, at)
+            eng.slots[s].deadline_ms = now + eng.config.limits.idle_timeout_ms
+        }
+        // Peer WINDOW_UPDATE frames may have freed outbound send window for paused streams!
+        h2_resume_paused_exchanges(mut eng, mut poll, mut tls_rt, s, now)
+        if eng.slots[s].client_eof && h2_conn_active_streams(eng, s) == 0u64 {
+            if !client_has_pending_tx(eng, s) {
+                close_slot(mut eng, mut poll, mut tls_rt, s, now)
+            } else {
+                eng.slots[s].phase = .FlushAndClose
+            }
+        }
+    }
+}
+
+/// Handles a client socket poll event for an `.H2Active` `ConnSlot`.
+priv fn on_h2_client_event(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    s: u64,
+    readable: bool,
+    writable: bool,
+    dead: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    if writable && client_has_pending_tx(eng, s) {
+        if client_flush(mut eng, mut tls_rt, s) == .Failed {
+            close_slot(mut eng, mut poll, mut tls_rt, s, now)
+            return
+        }
+        h2_resume_paused_exchanges(mut eng, mut poll, mut tls_rt, s, now)
+    }
+    if readable {
+        match client_recv_into(mut eng, mut tls_rt, s, false, IO_CHUNK_BYTES) {
+            .Moved { bytes: _ } => {
+                h2_drive_client_rx(mut eng, mut poll, mut tls_rt, s, now)
+            }
+            .Blocked => ()
+            .Ended => {
+                if !eng.slots[s].c_rx.is_empty() {
+                    h2_drive_client_rx(mut eng, mut poll, mut tls_rt, s, now)
+                }
+                if s < eng.slots.len() && eng.slots[s].phase == .H2Active {
+                    close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                }
+                return
+            }
+            .Failed => {
+                close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                return
+            }
+        }
+    } else if dead {
+        close_slot(mut eng, mut poll, mut tls_rt, s, now)
+        return
+    }
+    if s < eng.slots.len() && eng.slots[s].phase == .H2Active {
+        sync_interests(mut eng, mut poll, s)
+    }
+}
+
+/// Handles an upstream socket poll event belonging to `H2Exchange` `ex`.
+priv fn on_h2_upstream_event(
+    mut eng: Engine,
+    mut poll: std.sys.Poller,
+    mut tls_rt: TlsRuntime,
+    ex: u64,
+    readable: bool,
+    writable: bool,
+    dead: bool,
+    now: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    if ex >= eng.h2_exchanges.len() || eng.h2_exchanges[ex].phase == .Free { return }
+    let phase = eng.h2_exchanges[ex].phase
+    if phase == .ConnectUpstream {
+        let uf = std.os.from_raw(eng.h2_exchanges[ex].upstream_fd)
+        let fin = try std.sys.Net.connect_finish(uf)
+        let _ = std.os.into_raw(move uf)
+        if fin.is_err() || dead {
+            h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, .ConnectFailed, now)
+        } else {
+            eng.h2_exchanges[ex].phase = .SendUpstream
+            eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.upstream_header_timeout_ms
+            h2_drive_send_upstream(mut eng, mut poll, mut tls_rt, ex, now)
+        }
+        h2_sync_exchange_upstream(mut eng, mut poll, ex)
+        return
+    }
+    if phase == .SendUpstream {
+        if readable {
+            match recv_some(eng.h2_exchanges[ex].upstream_fd, mut eng.h2_exchanges[ex].u_rx, IO_CHUNK_BYTES) {
+                .Moved { bytes: _ } => {
+                    eng.h2_exchanges[ex].resp_any_bytes = true
+                    h2_try_parse_response(mut eng, mut poll, mut tls_rt, ex, now)
+                }
+                .Ended | .Failed => {
+                    let err: proxy.UpstreamError = if eng.h2_exchanges[ex].reused_conn { .StaleConnection } else { .ConnectFailed }
+                    h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, err, now)
+                    return
+                }
+                .Blocked => ()
+            }
+        }
+        if eng.h2_exchanges[ex].phase == .SendUpstream && writable {
+            h2_drive_send_upstream(mut eng, mut poll, mut tls_rt, ex, now)
+        } else if eng.h2_exchanges[ex].phase == .SendUpstream && dead {
+            let err: proxy.UpstreamError = if eng.h2_exchanges[ex].reused_conn { .StaleConnection } else { .ConnectFailed }
+            h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, err, now)
+            return
+        }
+        h2_sync_exchange_upstream(mut eng, mut poll, ex)
+        return
+    }
+    if phase == .ReadRespHead {
+        match recv_some(eng.h2_exchanges[ex].upstream_fd, mut eng.h2_exchanges[ex].u_rx, IO_CHUNK_BYTES) {
+            .Moved { bytes: _ } => {
+                eng.h2_exchanges[ex].resp_any_bytes = true
+                h2_try_parse_response(mut eng, mut poll, mut tls_rt, ex, now)
+            }
+            .Blocked => {
+                if dead {
+                    let err: proxy.UpstreamError = if eng.h2_exchanges[ex].reused_conn && !eng.h2_exchanges[ex].resp_any_bytes {
+                        .StaleConnection
+                    } else {
+                        .BadResponse
+                    }
+                    h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, err, now)
+                    return
+                }
+            }
+            .Ended | .Failed => {
+                let err: proxy.UpstreamError = if eng.h2_exchanges[ex].reused_conn && !eng.h2_exchanges[ex].resp_any_bytes {
+                    .StaleConnection
+                } else {
+                    .BadResponse
+                }
+                h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, err, now)
+                return
+            }
+        }
+        h2_sync_exchange_upstream(mut eng, mut poll, ex)
+        return
+    }
+    if phase == .RelayRespBody {
+        let s = eng.h2_exchanges[ex].conn_slot
+        let sid = eng.h2_exchanges[ex].stream_id
+        for step in 0u32..MAX_RELAY_DRAIN_STEPS {
+            if eng.h2_exchanges[ex].phase != .RelayRespBody || h2_stream_send_backpressured(eng, s, sid) {
+                break
+            }
+            match recv_some(eng.h2_exchanges[ex].upstream_fd, mut eng.h2_exchanges[ex].u_rx, IO_CHUNK_BYTES) {
+                .Moved { bytes } => {
+                    if bytes > 0u64 {
+                        eng.h2_exchanges[ex].deadline_ms = now + eng.config.limits.body_timeout_ms
+                    }
+                    h2_advance_resp_body(mut eng, mut poll, mut tls_rt, ex, false, now)
+                    if bytes < IO_CHUNK_BYTES || eng.h2_exchanges[ex].phase != .RelayRespBody {
+                        break
+                    }
+                }
+                .Blocked => {
+                    if step == 0u32 && dead {
+                        h2_advance_resp_body(mut eng, mut poll, mut tls_rt, ex, true, now)
+                    }
+                    break
+                }
+                .Ended => {
+                    h2_advance_resp_body(mut eng, mut poll, mut tls_rt, ex, true, now)
+                    break
+                }
+                .Failed => {
+                    h2_reset_stream(mut eng, s, sid, .Internal)
+                    let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+                    eng.stats.h2_streams_reset = eng.stats.h2_streams_reset + 1u64
+                    h2_free_exchange(mut eng, mut poll, ex, false, true, now)
+                    return
+                }
+            }
+        }
+        h2_sync_exchange_upstream(mut eng, mut poll, ex)
+        if s < eng.slots.len() && eng.slots[s].phase == .H2Active {
+            sync_interests(mut eng, mut poll, s)
+        }
+    }
+}
+
+/// Emits `GOAWAY(NO_ERROR)` on every active HTTP/2 client connection for graceful drain shutdown.
+priv fn h2_drain_all(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
+    for s in 0u64..eng.slots.len() {
+        if eng.slots[s].phase != .H2Active { continue }
+        eng.slots[s].client_eof = true
+        h2_drain_conn_raw(mut eng, s)
+        let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+        if h2_conn_active_streams(eng, s) == 0u64 {
+            if !client_has_pending_tx(eng, s) {
+                close_slot(mut eng, mut poll, mut tls_rt, s, now)
+            } else {
+                eng.slots[s].phase = .FlushAndClose
+            }
+        } else {
+            sync_interests(mut eng, mut poll, s)
+        }
+    }
+}
+
+/// Sweeps per-stream deadlines across all active HTTP/2 exchanges.
+priv fn h2_sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+    for ex in 0u64..eng.h2_exchanges.len() {
+        let phase = eng.h2_exchanges[ex].phase
+        if phase == .Free { continue }
+        let dl = eng.h2_exchanges[ex].deadline_ms
+        if dl == 0u64 || now < dl { continue }
+        if phase == .ConnectUpstream {
+            h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, .ConnectTimeout, now)
+        } else if phase == .SendUpstream || phase == .ReadRespHead {
+            h2_handle_upstream_failure(mut eng, mut poll, mut tls_rt, ex, .HeaderTimeout, now)
+        } else if phase == .RecvReqBody {
+            h2_fail_exchange(mut eng, mut poll, mut tls_rt, ex, 408u16, "request body timeout\n", now)
+        } else {
+            let s = eng.h2_exchanges[ex].conn_slot
+            let sid = eng.h2_exchanges[ex].stream_id
+            h2_reset_stream(mut eng, s, sid, .Cancel)
+            let _ = h2_flush_scratch(mut eng, mut tls_rt, s)
+            eng.stats.h2_streams_reset = eng.stats.h2_streams_reset + 1u64
+            h2_free_exchange(mut eng, mut poll, ex, false, false, now)
+        }
+    }
+}

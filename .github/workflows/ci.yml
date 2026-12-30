@@ -73,3 +73,6 @@ jobs:
 
       - name: Run Edge Rate Limiting (429 + Retry-After + refill) probes
         run: python3 conformance/runners/ratelimit_probe.py ./target/bloodbal
+
+      - name: Run HTTP/2 (ALPN h2 over AWS-LC TLS 1.3 + h2c) conformance probes
+        run: python3 conformance/runners/h2_probe.py ./target/bloodbal

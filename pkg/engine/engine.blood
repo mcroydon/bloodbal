@@ -6,7 +6,7 @@
 namespace engine
 
 /// Engine package version.
-pub const VERSION: str = "0.4.4"
+pub const VERSION: str = "0.4.5"
 
 /// Runtime counters returned when an `Engine` finishes serving.
 @derive(Eq, Show)
@@ -27,9 +27,12 @@ pub struct Stats {
     pub tls_handshakes_completed: u64 = 0u64
     pub tls_handshakes_failed: u64 = 0u64
     pub requests_rate_limited: u64 = 0u64
+    pub h2_connections: u64 = 0u64
+    pub h2_streams_completed: u64 = 0u64
+    pub h2_streams_reset: u64 = 0u64
 }
 
-/// Standalone pure-HTTP/1.1 `proxy.TransportMeta` layer (ADR-0001).
+/// Standalone HTTP/1.1 + HTTP/2 `proxy.TransportMeta` layer (ADR-0001).
 pub layer StandaloneMeta: proxy.TransportMeta {
     fn engine_name() -> str {
         "bloodbal-poll-h1"
@@ -37,7 +40,7 @@ pub layer StandaloneMeta: proxy.TransportMeta {
     fn capabilities() -> proxy.EngineCaps {
         proxy.EngineCaps {
             supports_http11: true,
-            supports_http2: false,
+            supports_http2: true,
             supports_sendfile: true,
             supports_upgrade_splice: true,
             supports_proxy_protocol: true,

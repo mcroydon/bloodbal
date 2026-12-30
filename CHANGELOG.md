@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.5] — 2026-12-30
+
+### Added
+- **Multiplexed HTTP/2 (`h2` ALPN over AWS-LC TLS 1.3 & `h2c` prior-knowledge) (`pkg/engine/h2_exchange.blood`, `pkg/engine/reactor.blood`, `pkg/engine/tls.blood`):**
+  - Decoupled transport connections (`ConnSlot` + Blood `pkg/http` `H2Conn` in `H2Mode.Streaming`) from logical exchanges (`H2Exchange` table) so each connection multiplexes up to 128 concurrent streams over the single `std.sys.Poll` reactor.
+  - Negotiates ALPN `["h2", "http/1.1"]` on AWS-LC TLS 1.3 listeners and auto-detects cleartext `h2c` prior-knowledge preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`) on non-TLS listeners.
+  - End-to-end streaming flow-control backpressure (`release_stream_capacity`), `RST_STREAM` upstream cancellation, CVE-2023-44487 rapid-reset protection, `X-Reproxy-File` streaming over H2 DATA frames, RFC 9113 Cookie merging & hop-by-hop header scrubbing, shared `IdlePool` upstream keep-alive reuse, `GOAWAY` graceful shutdown draining, and OTEL tracing.
+  - Exposed `http2_enabled`, `h2_connections`, `h2_streams_completed`, `h2_streams_reset` on `/status` and Prometheus `/metrics`, plus `conformance/runners/h2_probe.py` in CI.
+
+## [0.4.4] — 2026-12-30
+
+### Changed
+- Migrated TLS 1.3 termination from unaudited pure-Blood `pkg/tls` to swappable `tls.Tls` backed by statically-linked AWS-LC (`tls.awslc.Live`) at binary root (zero dynamic `libssl` dependencies; library packages remain FFI-free).
+
 ## [0.4.2] — 2026-12-29
 
 ### Added

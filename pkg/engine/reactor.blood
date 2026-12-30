@@ -36,6 +36,7 @@ priv enum ConnPhase {
     Free
     ProxyProto
     TlsHandshake
+    H2Active
     ReadReqHead
     BufferReqBody
     ConnectUpstream
@@ -220,6 +221,9 @@ pub struct Engine {
     priv health_probes: Vec<HealthProbe>
     priv pending_logs: Vec<str>
     priv slots: Vec<ConnSlot>
+    priv h2_conns: Vec<Option<http.H2Conn>>
+    priv h2_exchanges: Vec<H2Exchange>
+    priv h2_scratch: std.bytes.Bytes
     priv up_fd_owner: Vec<i64>
     priv scratch_headers: Vec<h1.Header>
     priv via_11_line: str
@@ -265,6 +269,9 @@ pub fn Engine.new(move config: proxy.Config) -> Engine fails { proxy.ConfigError
         health_probes: [],
         pending_logs: [],
         slots: [],
+        h2_conns: [],
+        h2_exchanges: [],
+        h2_scratch: std.bytes.Bytes.with_capacity(4096u64),
         up_fd_owner: [],
         scratch_headers: Vec.with_capacity(64u64),
         via_11_line: move via_11_line,
@@ -733,6 +740,9 @@ priv fn close_slot_with_err(
     let phase = eng.slots[s].phase
     if phase == .Free {
         return
+    }
+    if phase == .H2Active {
+        h2_abort_conn_exchanges(mut eng, mut poll, s, now)
     }
     // Release active upstream slot accounting without falsely ejecting healthy backends on client abort.
     let had_upstream = phase == .ConnectUpstream || phase == .SendUpstream || phase == .ReadRespHead || phase == .RelayRespBody || phase == .Tunnel
@@ -2459,6 +2469,13 @@ priv fn on_slot_event(
     }
     let phase = eng.slots[s].phase
 
+    if phase == .H2Active {
+        if !is_upstream {
+            on_h2_client_event(mut eng, mut poll, mut tls_rt, s, readable, writable, dead, now)
+        }
+        return
+    }
+
     if phase == .Tunnel {
         drive_tunnel(mut eng, mut poll, mut tls_rt, s, is_upstream, readable, writable, now)
         if dead && eng.slots[s].phase == .Tunnel {
@@ -2519,7 +2536,32 @@ priv fn on_slot_event(
                     close_slot(mut eng, mut poll, mut tls_rt, s, now)
                     return
                 }
-                .Established => {
+                .EstablishedH2 => {
+                    eng.stats.tls_handshakes_completed = eng.stats.tls_handshakes_completed + 1u64
+                    if !eng.slots[s].wire_rx.is_empty() {
+                        let (ok, peer_eof, _) = tls_decrypt_records(
+                            mut tls_rt, s, mut eng.slots[s].wire_rx, mut eng.slots[s].c_rx,
+                            BACKPRESSURE_WATERMARK + IO_CHUNK_BYTES, mut eng.slots[s].wire_tx,
+                        )
+                        if !ok {
+                            close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                            return
+                        }
+                        if !eng.slots[s].wire_tx.is_empty() {
+                            let _ = flush_buf(eng.slots[s].client_fd, mut eng.slots[s].wire_tx)
+                        }
+                        if peer_eof && eng.slots[s].c_rx.is_empty() {
+                            close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                            return
+                        }
+                    }
+                    h2_open_on_slot(mut eng, mut poll, mut tls_rt, s, now)
+                    if eng.slots[s].phase != .Free {
+                        sync_interests(mut eng, mut poll, s)
+                    }
+                    return
+                }
+                .EstablishedH1 => {
                     eng.stats.tls_handshakes_completed = eng.stats.tls_handshakes_completed + 1u64
                     eng.slots[s].phase = .ReadReqHead
                     eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
@@ -2665,7 +2707,10 @@ priv fn on_slot_event(
                                             eng.stats.tls_handshakes_failed = eng.stats.tls_handshakes_failed + 1u64
                                             close_slot(mut eng, mut poll, mut tls_rt, s, now)
                                             return
-                                        } else if hst == .Established {
+                                        } else if hst == .EstablishedH2 {
+                                            eng.stats.tls_handshakes_completed = eng.stats.tls_handshakes_completed + 1u64
+                                            h2_open_on_slot(mut eng, mut poll, mut tls_rt, s, now)
+                                        } else if hst == .EstablishedH1 {
                                             eng.stats.tls_handshakes_completed = eng.stats.tls_handshakes_completed + 1u64
                                             eng.slots[s].phase = .ReadReqHead
                                             eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
@@ -2678,7 +2723,11 @@ priv fn on_slot_event(
                                 } else {
                                     eng.slots[s].phase = .ReadReqHead
                                     eng.slots[s].deadline_ms = now + eng.config.limits.header_timeout_ms
-                                    try_parse_request(mut eng, mut poll, mut tls_rt, s, now)
+                                    if h2_has_full_preface(eng.slots[s].c_rx.view_of()) {
+                                        h2_open_on_slot(mut eng, mut poll, mut tls_rt, s, now)
+                                    } else if !h2_is_preface_prefix(eng.slots[s].c_rx.view_of()) {
+                                        try_parse_request(mut eng, mut poll, mut tls_rt, s, now)
+                                    }
                                 }
                             }
                         }
@@ -2690,7 +2739,16 @@ priv fn on_slot_event(
                                 eng.slots[s].deadline_ms = hdr_dl
                             }
                         }
-                        try_parse_request(mut eng, mut poll, mut tls_rt, s, now)
+                        if !eng.slots[s].is_admin && !eng.slots[s].is_tls && eng.slots[s].resp_status == 0u16 {
+                            let rx_v = eng.slots[s].c_rx.view_of()
+                            if h2_has_full_preface(rx_v) {
+                                h2_open_on_slot(mut eng, mut poll, mut tls_rt, s, now)
+                            } else if !h2_is_preface_prefix(rx_v) {
+                                try_parse_request(mut eng, mut poll, mut tls_rt, s, now)
+                            }
+                        } else {
+                            try_parse_request(mut eng, mut poll, mut tls_rt, s, now)
+                        }
                     } else if phase == .BufferReqBody {
                         advance_req_body(mut eng, mut poll, mut tls_rt, s, now)
                     }
@@ -3024,6 +3082,10 @@ priv fn sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: Tl
             } else if phase == .TlsHandshake {
                 eng.stats.tls_handshakes_failed = eng.stats.tls_handshakes_failed + 1u64
                 close_slot(mut eng, mut poll, mut tls_rt, s, now)
+            } else if phase == .H2Active {
+                if h2_conn_active_streams(eng, s) == 0u64 {
+                    close_slot(mut eng, mut poll, mut tls_rt, s, now)
+                }
             } else if phase == .ReadReqHead || phase == .BufferReqBody {
                 if !eng.slots[s].c_rx.is_empty() || phase == .BufferReqBody {
                     fail_client(mut eng, mut poll, mut tls_rt, s, 408u16, "request timeout\n", now)
@@ -3037,6 +3099,7 @@ priv fn sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: Tl
             }
         }
     }
+    h2_sweep_timeouts(mut eng, mut poll, mut tls_rt, now)
     let _ = eng.idle_pool.evict_expired(mut poll, now, eng.config.limits.idle_timeout_ms)
 }
 
@@ -3130,6 +3193,7 @@ priv fn serve_event_loop(
                     poll_drop(mut poll, raw_listener)
                     poll_drop(mut poll, raw_admin)
                     poll_drop(mut poll, raw_handoff_wake)
+                    h2_drain_all(mut eng, mut poll, mut tls_rt, now)
                 }
                 .Reload { config: next_cfg } => {
                     let next_tls = next_cfg.tls.clone()
@@ -3166,7 +3230,7 @@ priv fn serve_event_loop(
                 let ev = ready[i]
                 if ev.token.raw >= TOKEN_UPSTREAM_FD_BASE {
                     let ufd = (ev.token.raw - TOKEN_UPSTREAM_FD_BASE).to_i32()
-                    if get_up_fd_owner(eng, ufd) < 0i64 {
+                    if get_up_fd_owner(eng, ufd) == -1i64 {
                         let _ = eng.idle_pool.evict_fd(mut poll, ufd)
                     }
                 }
@@ -3207,6 +3271,17 @@ priv fn serve_event_loop(
                             mut tls_rt,
                             owner.to_u64(),
                             true,
+                            ev.readable,
+                            ev.writable,
+                            ev.hangup || ev.error,
+                            tick_now,
+                        )
+                    } else if owner <= -2i64 {
+                        on_h2_upstream_event(
+                            mut eng,
+                            mut poll,
+                            mut tls_rt,
+                            (-owner - 2i64).to_u64(),
                             ev.readable,
                             ev.writable,
                             ev.hangup || ev.error,
@@ -3303,6 +3378,10 @@ priv fn serve_event_loop(
         req_bodies_spooled: eng.stats.req_bodies_spooled,
         tls_handshakes_completed: eng.stats.tls_handshakes_completed,
         tls_handshakes_failed: eng.stats.tls_handshakes_failed,
+        requests_rate_limited: eng.stats.requests_rate_limited,
+        h2_connections: eng.stats.h2_connections,
+        h2_streams_completed: eng.stats.h2_streams_completed,
+        h2_streams_reset: eng.stats.h2_streams_reset,
     }
 }
 
