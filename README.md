@@ -1,9 +1,10 @@
 # bloodbal
 
-A strict, pure-Blood HTTP/1.1 reverse proxy and internal reproxy in the spirit of **Perlbal** and **Nginx**.
+A strict, pure-Blood **HTTP/1.1 & HTTP/2** reverse proxy and internal reproxy (`Blood 0.0.28`, zero `unsafe`, `0` lint findings) in the spirit of **Perlbal** and **Nginx**.
 
-- **RFC-driven:** Built directly against **RFC 9110** (HTTP Semantics) and **RFC 9112** (HTTP/1.1 Message Syntax & Routing).
-- **Optional pure-Blood TLS 1.3 termination:** Zero-FFI, zero-`unsafe` non-blocking TLS 1.3 via Blood's `pkg/tls` (`--tls-cert`/`--tls-key` or `[tls]` in TOML, live `SIGHUP`/`POST /reload` cert reload, `X-Forwarded-Proto: https`, encrypted `X-Reproxy-File` `200`/`206`, and `101 Upgrade` tunneling) — while `pkg/h1` and `pkg/proxy` remain strictly `caps: []` with zero crypto dependencies.
+- **RFC-driven HTTP/1.1 + Multiplexed HTTP/2:** Built against **RFC 9110** (HTTP Semantics), **RFC 9112** (HTTP/1.1 Message Syntax & Routing), and **RFC 9113** (HTTP/2 over `h2` ALPN & `h2c` prior knowledge) with a decoupled `ConnSlot`/`H2Exchange` architecture, streaming flow control, and **CVE-2023-44487** rapid-reset protection.
+- **Statically-linked AWS-LC TLS 1.3 termination (`tls.awslc`):** Non-blocking TLS 1.3 via Blood `0.0.28`'s `tls.Tls` service (`--tls-cert`/`--tls-key` or `[tls]` in TOML, live `SIGHUP`/`POST /reload` cert reload, authoritative `X-Forwarded-Proto: https` with `trusted_proxies`, encrypted `X-Reproxy-File` `200`/`206`, and `101 Upgrade` tunneling) with zero dynamic `libssl`/`libcrypto` links — while `pkg/h1` and `pkg/proxy` remain strictly `caps: []` with zero FFI or crypto dependencies.
+- **Edge Rate Limiting & OpenTelemetry:** Zero-allocation O(1) edge token-bucket rate limiting (`--rate-limit-rps`, `--rate-limit-burst`, `429 Too Many Requests` + `Retry-After`) and pure-Blood `pkg/otel` W3C `traceparent` propagation + OTLP/HTTP JSON span export (`OTEL_EXPORTER_OTLP_ENDPOINT`).
 - **Transport-agnostic core:** Proxy brain (`pkg/proxy`) and RFC 9112 framing (`pkg/h1`) are pure sans-I/O packages (`caps: []`, zero `unsafe`) separated from the evented transport (`pkg/engine`) behind a narrow Blood `service` boundary.
 - **Zero-config CLI + TOML:** Run one-liners (`bloodbal --listen 127.0.0.1:8080 --upstream 127.0.0.1:3000`) or full TOML configs with live pool management.
 
@@ -28,14 +29,14 @@ A strict, pure-Blood HTTP/1.1 reverse proxy and internal reproxy in the spirit o
            [Backend App Workers / Storage]
 ```
 
-> **Security notice:** Cleartext HTTP/1.1 listeners should only be exposed inside private networks or behind an external edge terminator; for direct HTTPS termination, enable `[tls]` / `--tls-cert` + `--tls-key` (Blood's pre-1.0 `pkg/tls` is pure-Blood TLS 1.3 and awaiting formal third-party crypto audit — see [SECURITY.md](SECURITY.md)).
+> **Security notice:** Cleartext HTTP listeners should only be exposed inside private networks or behind an external edge terminator (configure `trusted_proxies` to preserve `X-Forwarded-Proto: https` behind Cloudflare Tunnel / ALB / Caddy). For direct HTTPS + `h2` ALPN termination, enable `[tls]` / `--tls-cert` + `--tls-key` (backed by statically-linked **AWS-LC** via `tls.awslc` — see [SECURITY.md](SECURITY.md)).
 
 ## Workspace Layout
 
 - [`pkg/h1`](pkg/h1/) (`caps: []`) — Pure sans-I/O RFC 9112 / RFC 9110 HTTP/1.1 parser, chunked codec, hop-by-hop header hygiene, and serializer.
-- [`pkg/proxy`](pkg/proxy/) (`caps: []`) — Routing, CIDR ACLs, upstream pools & load balancing, health checks, Perlbal `X-Reproxy-URL` / `X-Reproxy-File`, HAProxy PROXY protocol v1/v2, and TOML config.
-- [`pkg/engine`](pkg/engine/) (`caps: [.Clock, .Fs, .Net, .Random]`) — Non-blocking single-poller (`std.sys.Poll`) dual-socket reactor with optional pure-Blood TLS 1.3 termination (`pkg/tls`), keep-alive pooling, active background HTTP/TCP health checks, slow-client upload disk spooling, `sendfile` / encrypted TLS reproxy, blind `Upgrade` splice, structured access logging, live `SIGHUP` / `POST /reload` hot-reload, and live loopback E2E + RFC 9112 + TLS 1.3 conformance tests.
-- [`app`](app/) (`caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`) — `bloodbal` CLI binary (zero-config mode + TOML config, `--tls-cert`/`--tls-key`, `--workers N` cross-platform round-robin worker scaling, `--access-log`, `SIGHUP` hot-reload, graceful `SIGINT`/`SIGTERM` drain, and interactive `pkg/tui` `--top` live dashboard).
+- [`pkg/proxy`](pkg/proxy/) (`caps: []`) — Routing, CIDR ACLs, `trusted_proxies`, upstream pools & load balancing, health checks, Perlbal `X-Reproxy-URL` / `X-Reproxy-File`, HAProxy PROXY protocol v1/v2, and TOML config.
+- [`pkg/engine`](pkg/engine/) — Non-blocking single-poller (`std.sys.Poll`) dual-socket reactor with statically-linked AWS-LC TLS 1.3 (`tls.awslc`), decoupled multiplexed HTTP/2 (`h2` ALPN + `h2c` with rapid-reset protection), O(1) token-bucket rate limiting, OpenTelemetry (`pkg/otel`) W3C `traceparent` + OTLP export, keep-alive pooling, active background HTTP/TCP health checks, slow-client upload disk spooling, `sendfile` / encrypted TLS reproxy, blind `Upgrade` splice, structured access logging, live `SIGHUP` / `POST /reload` hot-reload, and live loopback E2E + RFC 9112 + HTTP/2 + TLS 1.3 conformance tests.
+- [`app`](app/) — `bloodbal` CLI binary (zero-config mode + TOML config, `--tls-cert`/`--tls-key`, `--rate-limit-rps`/`--rate-limit-burst`, `--workers N` cross-platform round-robin worker scaling, `--access-log`, `SIGHUP` hot-reload, graceful `SIGINT`/`SIGTERM` drain, and interactive `pkg/tui` `--top` live dashboard).
 - [`docs/decisions`](docs/decisions/) — Architecture Decision Records (`ADR-0001` onward).
 - [`docs/rfc-matrix.md`](docs/rfc-matrix.md) — RFC 9110 / RFC 9112 requirement traceability matrix.
 - [`docs/NOT-SUPPORTED.md`](docs/NOT-SUPPORTED.md) — Explicit "strict on purpose" specification of refused HTTP/1.1 features and the CVE classes they eliminate.
@@ -43,17 +44,18 @@ A strict, pure-Blood HTTP/1.1 reverse proxy and internal reproxy in the spirit o
 
 ## Quickstart
 
-Fetch locked dependencies and build the standalone binary (`~2.3 MiB` with `--opt 3 --lto thin`, zero crypto dependencies):
+Fetch locked dependencies and build the standalone binary (`--opt 3 --lto thin`, zero dynamic `libssl`/`libcrypto` links):
 
 ```sh
 blood pkg fetch
 blood build bloodbal.main --opt 3 --lto thin -o target/bloodbal
 ```
 
-Run in zero-config mode (with optional multi-worker scaling, structured access logs, and live admin):
+Run in zero-config mode (with optional TLS 1.3 + `h2`, rate limiting, multi-worker scaling, structured access logs, and live admin):
 
 ```sh
-./target/bloodbal --listen 127.0.0.1:8080 --upstream 127.0.0.1:3000 --admin 127.0.0.1:9090 --workers 4 --access-log json
+./target/bloodbal --listen 127.0.0.1:8080 --upstream 127.0.0.1:3000 --admin 127.0.0.1:9090 --workers 4 --rate-limit-rps 200 --access-log json
+./target/bloodbal --listen 127.0.0.1:8443 --upstream 127.0.0.1:3000 --tls-cert cert.pem --tls-key key.pem
 ```
 
 Or with a full TOML config (see [examples/bloodbal.toml](examples/bloodbal.toml)):
@@ -90,7 +92,7 @@ kill -HUP <bloodbal_pid>
 
 Invalid TOML or policy errors on `SIGHUP` are rejected while keeping the previous active configuration running; surviving backends preserve EWMA latency, drain state, and counters across reloads.
 
-## Benchmarks (Apple M2, Blood `0.0.23`, `--opt 3 --lto thin`)
+## Benchmarks (measured on Apple M2, Blood `0.0.23`, `--opt 3 --lto thin`)
 
 Reproduce with `blood bench` and `python3 bench/bench_proxy.py ./target/bloodbal` (powered by native [`bloodwrk`](https://github.com/mcroydon/bloodwrk)):
 
