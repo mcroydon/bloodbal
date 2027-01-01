@@ -31,7 +31,7 @@ pub fn IdlePool.len(p: IdlePool) -> u64 {
 }
 
 /// Closes raw socket descriptor `fd` through `std.sys.Net` quietly.
-pub fn close_raw_net(fd: i32) needs { std.sys.Net } {
+pub fn close_raw_net(fd: i32) needs { std.sys.Net, std.os.Libc } {
     if fd >= 0i32 {
         let f = std.os.from_raw(fd)
         std.sys.Net.close_quiet(move f)
@@ -39,7 +39,7 @@ pub fn close_raw_net(fd: i32) needs { std.sys.Net } {
 }
 
 /// Closes raw file descriptor `fd` through `std.sys.Fs` quietly.
-pub fn close_raw_file(fd: i32) needs { std.sys.Fs } {
+pub fn close_raw_file(fd: i32) needs { std.sys.Fs, std.os.Libc } {
     if fd >= 0i32 {
         let f = std.os.from_raw(fd)
         std.sys.Fs.close(move f) ?? ()
@@ -57,7 +57,7 @@ pub fn IdlePool.take(
     backend_idx: u32,
     now_ms: u64,
     idle_timeout_ms: u64,
-) -> Option<i32> needs { std.sys.Net, std.sys.Poll } {
+) -> Option<i32> needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let i = p.entries.len()
     loop (idx: u64 = i) {
         if idx == 0u64 {
@@ -94,7 +94,7 @@ pub fn IdlePool.take(
 }
 
 /// Evicts and closes a specific idle FD (called when `poll` reports EOF, error, or unsolicited bytes).
-pub fn IdlePool.evict_fd(mut p: IdlePool, mut poll: std.sys.Poller, fd: i32) -> bool needs { std.sys.Net, std.sys.Poll } {
+pub fn IdlePool.evict_fd(mut p: IdlePool, mut poll: std.sys.Poller, fd: i32) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     for pos in 0u64..p.entries.len() {
         if p.entries[pos].fd == fd {
             let last = p.entries.len() - 1u64
@@ -138,7 +138,7 @@ pub fn IdlePool.put_if_room(
 }
 
 /// Evicts and closes all idle connections older than `idle_timeout_ms`.
-pub fn IdlePool.evict_expired(mut p: IdlePool, mut poll: std.sys.Poller, now_ms: u64, idle_timeout_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+pub fn IdlePool.evict_expired(mut p: IdlePool, mut poll: std.sys.Poller, now_ms: u64, idle_timeout_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if idle_timeout_ms == 0u64 {
         return 0u64
     }
@@ -165,7 +165,7 @@ pub fn IdlePool.evict_expired(mut p: IdlePool, mut poll: std.sys.Poller, now_ms:
 }
 
 /// Evicts, deregisters from `poll`, and closes every pooled upstream socket (used on reload/shutdown).
-pub fn IdlePool.evict_all(mut p: IdlePool, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+pub fn IdlePool.evict_all(mut p: IdlePool, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     for i in 0u64..p.entries.len() {
         let fd = p.entries[i].fd
         poll_drop(mut poll, fd)
@@ -175,7 +175,7 @@ pub fn IdlePool.evict_all(mut p: IdlePool, mut poll: std.sys.Poller) needs { std
 }
 
 /// Closes every pooled upstream socket (used on graceful shutdown outside a poller).
-pub fn IdlePool.close_all(mut p: IdlePool) needs { std.sys.Net } {
+pub fn IdlePool.close_all(mut p: IdlePool) needs { std.sys.Net, std.os.Libc } {
     for i in 0u64..p.entries.len() {
         close_raw_net(p.entries[i].fd)
     }

@@ -542,7 +542,7 @@ priv fn admin_http_call(
     target: proxy.ListenAddr,
     method: str,
     path: str,
-) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let connected = match target {
         .Tcp { addr } => std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 500_000_000i64 }))?
         .Unix { path: sock_path, mode: _ } => std.sys.Unix.connect(sock_path)?
@@ -608,7 +608,7 @@ priv fn refresh_dashboard(
     mut st: DashboardState,
     target: proxy.ListenAddr,
     now_ms: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let status_res = try {
         let s_bytes = admin_http_call(target, "GET", "/status")?
         let p_bytes = admin_http_call(target, "GET", "/pools")?

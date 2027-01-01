@@ -32,7 +32,7 @@ priv fn health_token(idx: u64) -> std.sys.Token {
 }
 
 /// Closes all active health probe sockets (called on shutdown or config reload).
-priv fn close_all_health_probes(mut eng: Engine, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_all_health_probes(mut eng: Engine, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     for i in 0u64..eng.health_probes.len() {
         let fd = eng.health_probes[i].fd
         if fd >= 0i32 {
@@ -46,7 +46,7 @@ priv fn close_all_health_probes(mut eng: Engine, mut poll: std.sys.Poller) needs
 }
 
 /// Rebuilds the active health probe table whenever `eng.config_gen` changes.
-priv fn sync_health_probes(mut eng: Engine, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn sync_health_probes(mut eng: Engine, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if eng.health_gen == eng.config_gen {
         return
     }
@@ -82,7 +82,7 @@ priv fn finish_health_probe(
     idx: u64,
     ok: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let fd = eng.health_probes[idx].fd
     if fd >= 0i32 {
         poll_drop(mut poll, fd)
@@ -128,7 +128,7 @@ priv fn prepare_health_request(mut eng: Engine, idx: u64) {
 }
 
 /// Advances sending an HTTP health probe request.
-priv fn drive_health_send(mut eng: Engine, mut poll: std.sys.Poller, idx: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn drive_health_send(mut eng: Engine, mut poll: std.sys.Poller, idx: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let fd = eng.health_probes[idx].fd
     match flush_buf(fd, mut eng.health_probes[idx].tx) {
         .Moved { bytes: _ } => {
@@ -153,7 +153,7 @@ priv fn drive_health_send(mut eng: Engine, mut poll: std.sys.Poller, idx: u64, n
 }
 
 /// Starts one due active health probe for `eng.health_probes[idx]`.
-priv fn start_health_probe(mut eng: Engine, mut poll: std.sys.Poller, idx: u64, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+priv fn start_health_probe(mut eng: Engine, mut poll: std.sys.Poller, idx: u64, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc } {
     let pidx = eng.health_probes[idx].pool_idx.to_u64()
     let bidx = eng.health_probes[idx].backend_idx.to_u64()
     if pidx >= eng.pools.len() || bidx >= eng.pools[pidx].backends.len() {
@@ -227,7 +227,7 @@ priv fn on_health_event(
     writable: bool,
     dead: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if idx >= eng.health_probes.len() {
         return
     }
@@ -308,7 +308,7 @@ priv fn on_health_event(
 }
 
 /// Runs periodic scheduling and timeout enforcement for all active health probes.
-priv fn drive_health_checks(mut eng: Engine, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+priv fn drive_health_checks(mut eng: Engine, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc } {
     sync_health_probes(mut eng, mut poll, now)
     for i in 0u64..eng.health_probes.len() {
         let phase = eng.health_probes[i].phase

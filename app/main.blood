@@ -97,7 +97,7 @@ pub fn default_tcp_peer(listen: proxy.ListenAddr) -> proxy.PeerIdentity {
 }
 
 /// Non-blocking 1-byte wakeup poke to a worker's socketpair write end.
-priv fn poke_wake(raw_fd: i32, wake_byte: std.bytes.Bytes) needs { std.sys.Net } {
+priv fn poke_wake(raw_fd: i32, wake_byte: std.bytes.Bytes) needs { std.sys.Net, std.os.Libc } {
     if raw_fd < 0i32 {
         return
     }
@@ -107,7 +107,7 @@ priv fn poke_wake(raw_fd: i32, wake_byte: std.bytes.Bytes) needs { std.sys.Net }
 }
 
 /// Closes a raw socket FD quietly.
-priv fn close_raw_sock(raw_fd: i32) needs { std.sys.Net } {
+priv fn close_raw_sock(raw_fd: i32) needs { std.sys.Net, std.os.Libc } {
     if raw_fd >= 0i32 {
         std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
     }
@@ -140,7 +140,7 @@ priv fn run_worker(
     wcfg: WorkerConfig,
     stop_flag: std.sync.Atomic<bool>,
     reload_gen: std.sync.Atomic<u64>,
-) -> engine.Stats needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError } {
+) -> engine.Stats needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
     let worker_args = Args {
         config: wcfg.config_path.clone(),
         listen: wcfg.listen_str.clone(),
@@ -240,7 +240,7 @@ pub fn main() -> u8 needs {
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Random,
-    std.sys.Signals,
+    std.sys.Signals, std.os.Libc
 } {
     try {
         let parsed = cli.parse<Args>(std.os.args())?

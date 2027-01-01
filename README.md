@@ -1,9 +1,9 @@
 # bloodbal
 
-A strict, pure-Blood **HTTP/1.1 & HTTP/2** reverse proxy and internal reproxy (`Blood 0.0.28`, zero `unsafe`, `0` lint findings) in the spirit of **Perlbal** and **Nginx**.
+A strict, pure-Blood **HTTP/1.1 & HTTP/2** reverse proxy and internal reproxy (`Blood 0.0.30`, zero `unsafe`, `0` lint findings) in the spirit of **Perlbal** and **Nginx**.
 
 - **RFC-driven HTTP/1.1 + Multiplexed HTTP/2:** Built against **RFC 9110** (HTTP Semantics), **RFC 9112** (HTTP/1.1 Message Syntax & Routing), and **RFC 9113** (HTTP/2 over `h2` ALPN & `h2c` prior knowledge) with a decoupled `ConnSlot`/`H2Exchange` architecture, streaming flow control, and **CVE-2023-44487** rapid-reset protection.
-- **Statically-linked AWS-LC TLS 1.3 termination (`tls.awslc`):** Non-blocking TLS 1.3 via Blood `0.0.28`'s `tls.Tls` service (`--tls-cert`/`--tls-key` or `[tls]` in TOML, live `SIGHUP`/`POST /reload` cert reload, authoritative `X-Forwarded-Proto: https` with `trusted_proxies`, encrypted `X-Reproxy-File` `200`/`206`, and `101 Upgrade` tunneling) with zero dynamic `libssl`/`libcrypto` links — while `pkg/h1` and `pkg/proxy` remain strictly `caps: []` with zero FFI or crypto dependencies.
+- **Statically-linked AWS-LC TLS 1.3 termination (`tls.awslc`):** Non-blocking TLS 1.3 via Blood `0.0.30`'s `tls.Tls` service (`--tls-cert`/`--tls-key` or `[tls]` in TOML, live `SIGHUP`/`POST /reload` cert reload, authoritative `X-Forwarded-Proto: https` with `trusted_proxies`, encrypted `X-Reproxy-File` `200`/`206`, and `101 Upgrade` tunneling) with zero dynamic `libssl`/`libcrypto` links — while `pkg/h1` and `pkg/proxy` remain strictly `caps: []` with zero FFI or crypto dependencies.
 - **Edge Rate Limiting & OpenTelemetry:** Zero-allocation O(1) edge token-bucket rate limiting (`--rate-limit-rps`, `--rate-limit-burst`, `429 Too Many Requests` + `Retry-After`) and pure-Blood `pkg/otel` W3C `traceparent` propagation + OTLP/HTTP JSON span export (`OTEL_EXPORTER_OTLP_ENDPOINT`).
 - **Transport-agnostic core:** Proxy brain (`pkg/proxy`) and RFC 9112 framing (`pkg/h1`) are pure sans-I/O packages (`caps: []`, zero `unsafe`) separated from the evented transport (`pkg/engine`) behind a narrow Blood `service` boundary.
 - **Zero-config CLI + TOML:** Run one-liners (`bloodbal --listen 127.0.0.1:8080 --upstream 127.0.0.1:3000`) or full TOML configs with live pool management.

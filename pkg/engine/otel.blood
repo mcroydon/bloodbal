@@ -119,7 +119,6 @@ priv fn otel_from_config(cfg: OtelInitConfig) -> OtelRuntime needs { std.sys.Ran
         max_queue_size: 2048u64,
         max_export_batch_size: 64u64,
         scheduled_delay_ms: 1000u64,
-        export_timeout_ms: 2000u64,
     }
     let bp = otel.BatchProcessor.new(res.clone(), bcfg)
     OtelRuntime {
@@ -160,7 +159,7 @@ priv fn otel_start_request(
     (.Some(move sp), child_tp)
 }
 
-priv fn otlp_post_json(host: str, port: u16, path: str, payload: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn otlp_post_json(host: str, port: u16, path: str, payload: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let addr_res: Result<std.sys.SocketAddr, std.Malformed> = try { .Ok(std.sys.SocketAddr.parse_ip(host, port)?) } catch { e => .Err(e) }
     let .Ok(addr) = addr_res else { return false }
     let fd_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 200_000_000i64 }))?) } catch { e => .Err(e) }
@@ -225,7 +224,7 @@ priv fn otlp_post_json(host: str, port: u16, path: str, payload: str) -> bool ne
     ok
 }
 
-priv fn otel_flush(mut rt: OtelRuntime, now_ms: u64, force: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn otel_flush(mut rt: OtelRuntime, now_ms: u64, force: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     if !rt.enabled || rt.batch.is_empty() { return }
     if !force && rt.batch.len() < 16u64 && !rt.batch.should_flush(now_ms) { return }
     let spans = if force { rt.batch.drain_all() } else { rt.batch.take_batch(now_ms) }
@@ -246,7 +245,7 @@ priv fn otel_finish_request(
     move sp_opt: Option<otel.Span>,
     status: u16,
     now_ms: u64,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     if !rt.enabled { return }
     let .Some(sp) = move sp_opt else { return }
     if status > 0u16 {

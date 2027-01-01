@@ -250,7 +250,7 @@ pub fn step_of_io_err(err: std.sys.IoError) -> IoStep {
 
 /// Sends up to 256 KiB of `file` to `sock_fd` using `std.sys.Net.sendfile` (kernel zero-copy
 /// with automatic `Fs.read_at` fallback on virtual/simulated descriptors).
-pub fn sendfile_step(sock_fd: i32, mut file: FileStream) -> IoStep needs { std.sys.Net, std.sys.Fs } {
+pub fn sendfile_step(sock_fd: i32, mut file: FileStream) -> IoStep needs { std.sys.Net, std.sys.Fs, std.os.Libc } {
     if file.remaining == 0u64 {
         return .Ended
     }
@@ -275,7 +275,7 @@ pub fn sendfile_step(sock_fd: i32, mut file: FileStream) -> IoStep needs { std.s
 }
 
 /// Reads up to 64 KiB from `file` into `dst` (used when streaming `X-Reproxy-File` over TLS 1.3).
-pub fn read_file_chunk_into(mut file: FileStream, mut dst: std.bytes.Bytes) -> IoStep needs { std.sys.Fs } {
+pub fn read_file_chunk_into(mut file: FileStream, mut dst: std.bytes.Bytes) -> IoStep needs { std.sys.Fs, std.os.Libc } {
     if file.remaining == 0u64 {
         return .Ended
     }

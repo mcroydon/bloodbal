@@ -338,7 +338,7 @@ pub fn Router.from_config(config: Config) -> Router fails { ConfigError } {
                 id
             }
         } else {
-            let found_id: Option<u32> = match exact_hosts.get_str(host_norm) {
+            let found_id: Option<u32> = match exact_hosts.get_view(host_norm) {
                 .Some(id_v) => .Some(id_v + 0u32)
                 .None => .None
             }
@@ -347,7 +347,7 @@ pub fn Router.from_config(config: Config) -> Router fails { ConfigError } {
                 .None => {
                     let id = path_tables.len().to_u32()
                     path_tables.push(trie.RadixMap.new<u32>())
-                    exact_hosts.insert_str(host_norm, id)
+                    exact_hosts.insert(host_norm, id)
                     has_exact_hosts = true
                     id
                 }
@@ -363,7 +363,7 @@ pub fn Router.from_config(config: Config) -> Router fails { ConfigError } {
             prefix_ends_slash: pref.len() > 0 && pref.byte(pref.len() - 1) == '/',
             strip_prefix: r.strip_prefix,
         })
-        path_tables[tbl_idx.to_u64()].insert_str(pref, c_idx)
+        path_tables[tbl_idx.to_u64()].insert(pref, c_idx)
     }
 
     Router {
@@ -399,7 +399,7 @@ priv fn match_path_in_table(table: trie.RadixMap<u32>, routes: Vec<CompiledRoute
 priv fn find_route(r: Router, host_norm: str, path: [u8]) -> Option<u32> {
     // 1. Exact host match
     if !host_norm.is_empty() {
-        let exact_tbl: Option<u32> = match r.exact_hosts.get_str(host_norm) {
+        let exact_tbl: Option<u32> = match r.exact_hosts.get_view(host_norm) {
             .Some(id_v) => .Some(id_v + 0u32)
             .None => .None
         }

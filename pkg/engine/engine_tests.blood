@@ -30,7 +30,7 @@ priv fn run_proxy_raw(
     toml_cfg: str,
     raw_listener: i32,
     stop: std.sync.Atomic<bool>,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, std.os.Libc } fails { std.sys.IoError } {
     let eng = try {
         let cfg = proxy.Config.from_toml(toml_cfg)?
         Engine.new(move cfg)?
@@ -111,7 +111,7 @@ priv fn read_mock_req(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<(h1.Req
 }
 
 /// Mock echo backend: handles up to `max_reqs` keep-alive requests on one accepted connection.
-priv fn run_echo_backend(raw_listener: i32, max_reqs: u64) needs { std.sys.Net } {
+priv fn run_echo_backend(raw_listener: i32, max_reqs: u64) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     let accepted = try std.sys.Net.accept(listener)
@@ -158,7 +158,7 @@ priv fn drive_keepalive_client(proxy_port: u16) -> (str, str) needs { std.sys.Ne
 }
 
 test "end-to-end reverse proxy: prefix strip, header hygiene, POST body, and IdlePool keep-alive reuse" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
 
@@ -188,7 +188,7 @@ test "end-to-end reverse proxy: prefix strip, header hygiene, POST body, and Idl
 }
 
 /// Mock backend that replies with a chunked body echoing the received request body.
-priv fn run_chunked_backend(raw_listener: i32) needs { std.sys.Net } {
+priv fn run_chunked_backend(raw_listener: i32) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     let accepted = try std.sys.Net.accept(listener)
@@ -222,7 +222,7 @@ priv fn drive_chunked_100_client(proxy_port: u16) -> (bool, str) needs { std.sys
 }
 
 test "end-to-end chunked request, Expect 100-continue, chunked response, and smuggling rejection" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
 
@@ -254,7 +254,7 @@ test "end-to-end chunked request, Expect 100-continue, chunked response, and smu
 }
 
 /// Mock app server returning X-Reproxy-File directives for `/ok` and `/escape`.
-priv fn run_reproxy_file_backend(raw_listener: i32, req_count: u64) needs { std.sys.Net } {
+priv fn run_reproxy_file_backend(raw_listener: i32, req_count: u64) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     for _ in 0u64..req_count {
@@ -276,7 +276,7 @@ priv fn run_reproxy_file_backend(raw_listener: i32, req_count: u64) needs { std.
 }
 
 test "end-to-end Perlbal X-Reproxy-File: sendfile 200, Range 206, 416, and mount escape denial" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let dir = std.r#test.TempDir.with_prefix("bloodbal-reproxy")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
         let root_path = dir.path()
@@ -324,7 +324,7 @@ test "end-to-end Perlbal X-Reproxy-File: sendfile 200, Range 206, 416, and mount
 }
 
 /// Mock app server returning X-Reproxy-URL (allowlisted internal storage, admin SSRF, and metadata SSRF).
-priv fn run_reproxy_url_app(raw_listener: i32, storage_port: u16, admin_port: u16) needs { std.sys.Net } {
+priv fn run_reproxy_url_app(raw_listener: i32, storage_port: u16, admin_port: u16) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     for _ in 0u64..3u64 {
@@ -348,7 +348,7 @@ priv fn run_reproxy_url_app(raw_listener: i32, storage_port: u16, admin_port: u1
 }
 
 /// Mock internal storage node targeted by X-Reproxy-URL.
-priv fn run_storage_node(raw_listener: i32) needs { std.sys.Net } {
+priv fn run_storage_node(raw_listener: i32) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     let accepted = try std.sys.Net.accept(listener)
@@ -369,7 +369,7 @@ priv fn run_storage_node(raw_listener: i32) needs { std.sys.Net } {
 }
 
 test "end-to-end Perlbal X-Reproxy-URL fetches allowlisted internal storage and blocks SSRF" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (app_port, app_raw) = bind_ephemeral()?
         let (store_port, store_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
@@ -407,7 +407,7 @@ test "end-to-end Perlbal X-Reproxy-URL fetches allowlisted internal storage and 
 }
 
 /// Mock Upgrade backend: replies 101 Switching Protocols then echoes one line prefixed with "pong:".
-priv fn run_upgrade_backend(raw_listener: i32) needs { std.sys.Net } {
+priv fn run_upgrade_backend(raw_listener: i32) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     let accepted = try std.sys.Net.accept(listener)
@@ -439,7 +439,7 @@ priv fn drive_upgrade_client(proxy_port: u16) -> (str, str) needs { std.sys.Net 
 }
 
 test "end-to-end blind 101 Switching Protocols upgrade tunnel (zero crypto)" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
 
@@ -472,7 +472,7 @@ priv fn run_proxy_with_admin_raw(
     raw_listener: i32,
     raw_admin: i32,
     stop: std.sync.Atomic<bool>,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, std.os.Libc } fails { std.sys.IoError } {
     let eng = try {
         let cfg = proxy.Config.from_toml(toml_cfg)?
         Engine.new(move cfg)?
@@ -486,7 +486,7 @@ priv fn run_proxy_with_admin_raw(
     }
 }
 
-priv fn run_tagged_backend(raw_listener: i32, tag: str, req_count: u64) needs { std.sys.Net } {
+priv fn run_tagged_backend(raw_listener: i32, tag: str, req_count: u64) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     for _ in 0u64..req_count {
@@ -507,7 +507,7 @@ priv fn run_tagged_backend(raw_listener: i32, tag: str, req_count: u64) needs { 
 }
 
 test "end-to-end Perlbal admin plane: /status, /pools, /metrics, live drain, undrain, and weight" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (b0_port, b0_raw) = bind_ephemeral()?
         let (b1_port, b1_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
@@ -567,7 +567,7 @@ priv fn run_proxy_with_reload_raw(
     raw_listener: i32,
     raw_admin: i32,
     cmd: std.sync.Atomic<u64>,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, std.os.Libc } fails { std.sys.IoError } {
     let eng = try {
         let cfg = proxy.Config.from_toml(initial_toml)?
         Engine.new(move cfg)?
@@ -596,7 +596,7 @@ priv fn run_proxy_with_reload_raw(
 }
 
 test "end-to-end live config hot-reload preserves backend state, updates routes, and tracks counters" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (b0_port, b0_raw) = bind_ephemeral()?
         let (b1_port, b1_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
@@ -667,7 +667,7 @@ test "end-to-end live config hot-reload preserves backend state, updates routes,
     }
 }
 
-priv fn run_interim_and_mf_backend(raw_listener: i32) needs { std.sys.Net } {
+priv fn run_interim_and_mf_backend(raw_listener: i32) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     // Handle 3 exchanges on persistent or fresh sockets:
@@ -708,7 +708,7 @@ priv fn run_interim_and_mf_backend(raw_listener: i32) needs { std.sys.Net } {
 }
 
 test "end-to-end RFC 9110 interim 103 Early Hints and Max-Forwards decrement" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
 
@@ -748,7 +748,7 @@ test "end-to-end RFC 9110 interim 103 Early Hints and Max-Forwards decrement" {
     }
 }
 
-priv fn run_hc_backend(raw_listener: i32, healthy: std.sync.Atomic<bool>, tag: str, stop: std.sync.Atomic<bool>) needs { std.sys.Net } {
+priv fn run_hc_backend(raw_listener: i32, healthy: std.sync.Atomic<bool>, tag: str, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     let _ = try std.sys.Net.set_nonblocking(listener, true)
@@ -780,7 +780,7 @@ priv fn run_hc_backend(raw_listener: i32, healthy: std.sync.Atomic<bool>, tag: s
 }
 
 test "end-to-end active background HTTP health checks mark failing backend unhealthy and recover it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (b0_port, b0_raw) = bind_ephemeral()?
         let (b1_port, b1_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
@@ -842,7 +842,7 @@ test "end-to-end active background HTTP health checks mark failing backend unhea
     }
 }
 
-priv fn run_body_echo_backend(raw_listener: i32, req_count: u64) needs { std.sys.Net } {
+priv fn run_body_echo_backend(raw_listener: i32, req_count: u64) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     for _ in 0u64..req_count {
@@ -867,7 +867,7 @@ priv fn run_body_echo_backend(raw_listener: i32, req_count: u64) needs { std.sys
 }
 
 test "end-to-end slow-client upload disk spooling streams large CL and chunked bodies via sendfile" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
         let (admin_port, admin_raw) = bind_ephemeral()?
@@ -915,7 +915,7 @@ test "end-to-end slow-client upload disk spooling streams large CL and chunked b
 priv fn run_reuseport_worker(
     toml_cfg: str,
     stop: std.sync.Atomic<bool>,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, std.os.Libc } fails { std.sys.IoError } {
     let eng = try {
         let cfg = proxy.Config.from_toml(toml_cfg)?
         Engine.new(move cfg)?
@@ -930,7 +930,7 @@ priv fn run_reuseport_worker(
 }
 
 test "end-to-end multi-worker SO_REUSEPORT serves concurrent requests across 2 reactor threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, probe_raw) = bind_ephemeral()?
         close_raw_net(probe_raw)
@@ -971,7 +971,7 @@ priv fn run_handoff_worker(
     raw_wake_r: i32,
     inbox: std.sync.Channel<i32>,
     stop: std.sync.Atomic<bool>,
-) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo } fails { std.sys.IoError } {
+) -> Stats needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.PeerInfo, std.os.Libc } fails { std.sys.IoError } {
     let eng = try {
         let cfg = proxy.Config.from_toml(toml_cfg)?
         Engine.new(move cfg)?
@@ -992,7 +992,7 @@ priv fn run_handoff_worker(
 }
 
 test "end-to-end multi-worker round-robin handoff balances evenly across 2 reactor threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
         let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
@@ -1067,7 +1067,7 @@ test "end-to-end multi-worker round-robin handoff balances evenly across 2 react
     }
 }
 
-priv fn run_xff_echo_backend(raw_listener: i32) needs { std.sys.Net } {
+priv fn run_xff_echo_backend(raw_listener: i32) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     let accepted = try std.sys.Net.accept(listener)
@@ -1093,7 +1093,7 @@ priv fn run_xff_echo_backend(raw_listener: i32) needs { std.sys.Net } {
 
 test "security: PROXY UNKNOWN fails closed with ACLs and strips spoofed X-Forwarded-For without ACLs" {
     // 1. With allow_cidrs configured, PROXY UNKNOWN must be denied (connection closed without response).
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
         let toml_acl = "listen = \"127.0.0.1:$proxy_port\"\nproxy_protocol = true\ntrusted_proxies = [\"127.0.0.1/32\"]\nallow_cidrs = [\"127.0.0.1/32\", \"10.0.0.0/8\"]\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
@@ -1112,7 +1112,7 @@ test "security: PROXY UNKNOWN fails closed with ACLs and strips spoofed X-Forwar
     }
 
     // 2. Without ACLs, PROXY UNKNOWN clears peer & trusted_peer so client X-Forwarded-For is stripped.
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
         let toml_no_acl = "listen = \"127.0.0.1:$proxy_port\"\nproxy_protocol = true\ntrusted_proxies = [\"127.0.0.1/32\"]\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
@@ -1131,7 +1131,7 @@ test "security: PROXY UNKNOWN fails closed with ACLs and strips spoofed X-Forwar
 }
 
 test "security: TCP admin plane blocks DNS rebinding, cross-origin/cross-site requests, and CSRF POSTs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
         let (admin_port, admin_raw) = bind_ephemeral()?
@@ -1162,7 +1162,7 @@ test "security: TCP admin plane blocks DNS rebinding, cross-origin/cross-site re
     }
 }
 
-priv fn run_unsolicited_101_backend(raw_listener: i32) needs { std.sys.Net } {
+priv fn run_unsolicited_101_backend(raw_listener: i32) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     // Connection 1: sends unsolicited 101 to a regular GET; Connection 2: valid 101 tunnel that stays idle.
@@ -1181,7 +1181,7 @@ priv fn run_unsolicited_101_backend(raw_listener: i32) needs { std.sys.Net } {
     }
 }
 
-priv fn run_poison_idle_backend(raw_listener: i32) needs { std.sys.Net } {
+priv fn run_poison_idle_backend(raw_listener: i32) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     // Connection 1: normal keep-alive response PLUS unsolicited trailing bytes (poison attempt).
@@ -1210,7 +1210,7 @@ priv fn run_poison_idle_backend(raw_listener: i32) needs { std.sys.Net } {
 
 test "security: IdlePool evicts desynced upstream sockets and 101 tunnels enforce upgrade check and idle timeout" {
     // 1. Unsolicited 101 rejected with 502; idle 101 tunnel closes on tunnel_idle_timeout_ms.
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
         let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n[limits]\ntunnel_idle_timeout_ms = 120\n"
@@ -1233,7 +1233,7 @@ test "security: IdlePool evicts desynced upstream sockets and 101 tunnels enforc
     }
 
     // 2. Upstream trailing/unsolicited bytes never poison a second client via IdlePool.
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
         let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
@@ -1257,7 +1257,7 @@ test "security: IdlePool evicts desynced upstream sockets and 101 tunnels enforc
 }
 
 test "security: global max_total_spool_bytes cap rejects oversized spooled upload with 503" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
 
@@ -1290,7 +1290,7 @@ test "security: global max_total_spool_bytes cap rejects oversized spooled uploa
     }
 }
 
-priv fn run_ka_xff_backend(raw_listener: i32) needs { std.sys.Net } {
+priv fn run_ka_xff_backend(raw_listener: i32) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     let acc = try std.sys.Net.accept(listener)
@@ -1320,7 +1320,7 @@ priv fn run_ka_xff_backend(raw_listener: i32) needs { std.sys.Net } {
 }
 
 test "security: keep-alive requests preserve peer X-Forwarded-For and Forwarded across exchanges" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
         let toml_cfg = "listen = \"127.0.0.1:$proxy_port\"\n[[pools]]\nname = \"app\"\nbackends = [\"127.0.0.1:$up_port\"]\n[[routes]]\npath_prefix = \"/\"\npool = \"app\"\n"
@@ -1368,7 +1368,7 @@ test "security: keep-alive requests preserve peer X-Forwarded-For and Forwarded 
 /// Mock backend that sends response headers + partial body on `/slow` and waits for the
 /// proxy to close the upstream socket (zero sleeps, deterministic mid-flight abort),
 /// and responds immediately with `200 OK` on `/fast`.
-priv fn run_abort_resilient_backend(raw_listener: i32, total_conns: u64) needs { std.sys.Net } {
+priv fn run_abort_resilient_backend(raw_listener: i32, total_conns: u64) needs { std.sys.Net, std.os.Libc } {
     let listener = std.os.from_raw(raw_listener)
     defer { std.sys.Net.close_quiet(move listener) }
     for _ in 0u64..total_conns {
@@ -1393,7 +1393,7 @@ priv fn run_abort_resilient_backend(raw_listener: i32, total_conns: u64) needs {
 }
 
 test "security: client disconnects mid-request must not eject a healthy backend" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TestPeer } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, TestPeer } {
         let (up_port, up_raw) = bind_ephemeral()?
         let (proxy_port, proxy_raw) = bind_ephemeral()?
         let (admin_port, admin_raw) = bind_ephemeral()?

@@ -180,7 +180,7 @@ priv fn h2_stream_send_backpressured(eng: Engine, s: u64, stream_id: u32) -> boo
     }
 }
 
-priv fn h2_flush_scratch(mut eng: Engine, mut tls_rt: TlsRuntime, s: u64) -> IoStep needs { std.sys.Net, tls.Tls } {
+priv fn h2_flush_scratch(mut eng: Engine, mut tls_rt: TlsRuntime, s: u64) -> IoStep needs { std.sys.Net, tls.Tls, std.os.Libc } {
     if !eng.h2_scratch.is_empty() {
         eng.slots[s].c_tx.push_bytes(eng.h2_scratch.view_of())
         eng.h2_scratch.clear()
@@ -241,7 +241,7 @@ priv fn h2_sync_exchange_upstream(mut eng: Engine, mut poll: std.sys.Poller, ex:
     eng.h2_exchanges[ex].u_interest = sync_fd_interest(mut poll, ufd, upstream_fd_token(ufd), eng.h2_exchanges[ex].u_interest, want_u)
 }
 
-priv fn h2_release_exchange_resources(mut eng: Engine, mut poll: std.sys.Poller, ex: u64, pool_upstream: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn h2_release_exchange_resources(mut eng: Engine, mut poll: std.sys.Poller, ex: u64, pool_upstream: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
     if eng.h2_exchanges[ex].has_file {
         close_raw_file(eng.h2_exchanges[ex].file_stream.fd)
         eng.h2_exchanges[ex].file_stream.fd = -1i32
@@ -312,7 +312,7 @@ priv fn h2_emit_access_log(mut eng: Engine, ex: u64, status: u16, bytes_sent: u6
     }
 }
 
-priv fn h2_free_exchange(mut eng: Engine, mut poll: std.sys.Poller, ex: u64, pool_upstream: bool, blame_upstream: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn h2_free_exchange(mut eng: Engine, mut poll: std.sys.Poller, ex: u64, pool_upstream: bool, blame_upstream: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
     let phase = eng.h2_exchanges[ex].phase
     if phase == .Free { return }
     let had_upstream = phase == .ConnectUpstream || phase == .SendUpstream || phase == .ReadRespHead || phase == .RelayRespBody
@@ -342,7 +342,7 @@ priv fn h2_free_exchange(mut eng: Engine, mut poll: std.sys.Poller, ex: u64, poo
 }
 
 /// Aborts all active `H2Exchange` streams bound to client connection slot `s` and releases `H2Conn`.
-priv fn h2_abort_conn_exchanges(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn h2_abort_conn_exchanges(mut eng: Engine, mut poll: std.sys.Poller, s: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } {
     for i in 0u64..eng.h2_exchanges.len() {
         if eng.h2_exchanges[i].phase != .Free && eng.h2_exchanges[i].conn_slot == s {
             h2_free_exchange(mut eng, mut poll, i, false, false, now)
@@ -453,7 +453,7 @@ priv fn h2_send_simple_response(
     body: str,
     extra_hdrs: Vec<(str, str)>,
     reset_peer_body: bool,
-) needs { std.sys.Net, tls.Tls } {
+) needs { std.sys.Net, tls.Tls, std.os.Libc } {
     if s >= eng.h2_conns.len() { return }
     let via_val = h2_via_str(eng)
     let hdrs: Vec<http.H2Field> = [
@@ -490,7 +490,7 @@ priv fn h2_fail_exchange(
     status: u16,
     body: str,
     now: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     let s = eng.h2_exchanges[ex].conn_slot
     let sid = eng.h2_exchanges[ex].stream_id
     eng.h2_exchanges[ex].resp_status = status
@@ -509,7 +509,7 @@ priv fn h2_open_on_slot(
     mut tls_rt: TlsRuntime,
     s: u64,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls, std.os.Libc } {
     ensure_h2_conn_slot(mut eng, s)
     let max_in = if eng.config.limits.max_body_bytes > 0u64 { eng.config.limits.max_body_bytes } else { 1_048_576u64 }
     let cfg = http.H2Config {
@@ -584,7 +584,7 @@ priv fn h2_handle_upstream_failure(
     ex: u64,
     err: proxy.UpstreamError,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     let failed_bidx = eng.h2_exchanges[ex].backend_idx
     h2_release_exchange_resources(mut eng, mut poll, ex, false, now)
     let pidx = eng.h2_exchanges[ex].pool_idx.to_u64()
@@ -624,7 +624,7 @@ priv fn h2_start_upstream_attempt(
     ex: u64,
     exclude: Option<u32>,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     eng.h2_exchanges[ex].u_rx.clear()
     eng.h2_exchanges[ex].resp_any_bytes = false
     eng.h2_exchanges[ex].resp_interim_count = 0u32
@@ -722,7 +722,7 @@ priv fn h2_drive_send_upstream(
     mut tls_rt: TlsRuntime,
     ex: u64,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     if eng.h2_exchanges[ex].u_tx_sent < eng.h2_exchanges[ex].u_tx.len() {
         match flush_buf_from(eng.h2_exchanges[ex].upstream_fd, eng.h2_exchanges[ex].u_tx, eng.h2_exchanges[ex].u_tx_sent) {
             .Moved { bytes } => {
@@ -756,7 +756,7 @@ priv fn h2_finish_exchange(
     ex: u64,
     pool_upstream: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     let s = eng.h2_exchanges[ex].conn_slot
     if eng.h2_exchanges[ex].upstream_fd >= 0i32 && eng.h2_exchanges[ex].upstream_gen == eng.config_gen {
         let pidx = eng.h2_exchanges[ex].pool_idx.to_u64()
@@ -796,7 +796,7 @@ priv fn h2_send_data_chunk(
     stream_id: u32,
     data: [u8],
     end_stream: bool,
-) -> bool needs { std.sys.Net, tls.Tls } {
+) -> bool needs { std.sys.Net, tls.Tls, std.os.Libc } {
     if !h2_send_data_raw(mut eng, s, stream_id, data, end_stream) { return false }
     h2_flush_scratch(mut eng, mut tls_rt, s) != .Failed
 }
@@ -807,7 +807,7 @@ priv fn h2_drive_send_file(
     mut tls_rt: TlsRuntime,
     ex: u64,
     now: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     let s = eng.h2_exchanges[ex].conn_slot
     let sid = eng.h2_exchanges[ex].stream_id
     if s >= eng.slots.len() || eng.slots[s].phase != .H2Active {
@@ -860,7 +860,7 @@ priv fn h2_advance_resp_body(
     ex: u64,
     upstream_eof: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     let s = eng.h2_exchanges[ex].conn_slot
     let sid = eng.h2_exchanges[ex].stream_id
     if s >= eng.slots.len() || eng.slots[s].phase != .H2Active {
@@ -986,7 +986,7 @@ priv fn h2_try_parse_response(
     mut tls_rt: TlsRuntime,
     ex: u64,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     let s = eng.h2_exchanges[ex].conn_slot
     let sid = eng.h2_exchanges[ex].stream_id
     if s >= eng.slots.len() || eng.slots[s].phase != .H2Active {
@@ -1204,7 +1204,7 @@ priv fn h2_handle_inbound_headers(
     headers: Vec<http.H2Field>,
     end_stream: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     let method_str = ""
     let scheme_str = if eng.slots[s].is_tls { "https" } else { "http" }
     let authority_str = ""
@@ -1391,7 +1391,7 @@ priv fn h2_resume_paused_exchanges(
     mut tls_rt: TlsRuntime,
     s: u64,
     now: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     for i in 0u64..eng.h2_exchanges.len() {
         if eng.h2_exchanges[i].phase == .Free || eng.h2_exchanges[i].conn_slot != s { continue }
         if eng.h2_exchanges[i].phase == .SendFile {
@@ -1409,7 +1409,7 @@ priv fn h2_drive_client_rx(
     mut tls_rt: TlsRuntime,
     s: u64,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     if s >= eng.h2_conns.len() { return }
     let at = 0u64
     let rx_copy = std.bytes.Bytes.with_capacity(eng.slots[s].c_rx.len())
@@ -1523,7 +1523,7 @@ priv fn on_h2_client_event(
     writable: bool,
     dead: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     if writable && client_has_pending_tx(eng, s) {
         if client_flush(mut eng, mut tls_rt, s) == .Failed {
             close_slot(mut eng, mut poll, mut tls_rt, s, now)
@@ -1570,7 +1570,7 @@ priv fn on_h2_upstream_event(
     writable: bool,
     dead: bool,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     if ex >= eng.h2_exchanges.len() || eng.h2_exchanges[ex].phase == .Free { return }
     let phase = eng.h2_exchanges[ex].phase
     if phase == .ConnectUpstream {
@@ -1686,7 +1686,7 @@ priv fn on_h2_upstream_event(
 }
 
 /// Emits `GOAWAY(NO_ERROR)` on every active HTTP/2 client connection for graceful drain shutdown.
-priv fn h2_drain_all(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
+priv fn h2_drain_all(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls, std.os.Libc } {
     for s in 0u64..eng.slots.len() {
         if eng.slots[s].phase != .H2Active { continue }
         eng.slots[s].client_eof = true
@@ -1705,7 +1705,7 @@ priv fn h2_drain_all(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsR
 }
 
 /// Sweeps per-stream deadlines across all active HTTP/2 exchanges.
-priv fn h2_sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls } {
+priv fn h2_sweep_timeouts(mut eng: Engine, mut poll: std.sys.Poller, mut tls_rt: TlsRuntime, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, tls.Tls, std.os.Libc } {
     for ex in 0u64..eng.h2_exchanges.len() {
         let phase = eng.h2_exchanges[ex].phase
         if phase == .Free { continue }

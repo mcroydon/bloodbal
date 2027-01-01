@@ -26,7 +26,7 @@ priv fn spool_empty() -> ReqSpool {
 }
 
 /// Writes all bytes of `data` at file offset `offset` on `fd`.
-priv fn write_all_at(fd: i32, offset: u64, data: [u8]) -> bool needs { std.sys.Fs } {
+priv fn write_all_at(fd: i32, offset: u64, data: [u8]) -> bool needs { std.sys.Fs, std.os.Libc } {
     let f = std.os.from_raw(fd)
     let ok = loop (pos: u64 = 0u64) {
         if pos >= data.len() {
@@ -48,7 +48,7 @@ priv fn spool_open_and_spill(
     seq: u64,
     initial: [u8],
     extra: [u8],
-) -> Option<ReqSpool> needs { std.sys.Fs } {
+) -> Option<ReqSpool> needs { std.sys.Fs, std.os.Libc } {
     let (pid, salt) = std.sys.Fs.temp_seed("bloodbal-spool")
     let path = std.path.join(spool_dir, "bloodbal-spool-$pid-$salt-$seq.tmp")
     let os_path = std.path.OsPath.from_str(path)
@@ -87,7 +87,7 @@ priv fn spool_open_and_spill(
 }
 
 /// Appends `chunk` to an active disk spool file.
-priv fn spool_append(mut sp: ReqSpool, chunk: [u8]) -> bool needs { std.sys.Fs } {
+priv fn spool_append(mut sp: ReqSpool, chunk: [u8]) -> bool needs { std.sys.Fs, std.os.Libc } {
     if !sp.active || sp.fd < 0i32 {
         return false
     }
@@ -102,7 +102,7 @@ priv fn spool_append(mut sp: ReqSpool, chunk: [u8]) -> bool needs { std.sys.Fs }
 }
 
 /// Streams spooled request bytes to `upstream_fd` via zero-copy `sendfile_step`.
-priv fn spool_send_step(mut sp: ReqSpool, upstream_fd: i32) -> IoStep needs { std.sys.Net, std.sys.Fs } {
+priv fn spool_send_step(mut sp: ReqSpool, upstream_fd: i32) -> IoStep needs { std.sys.Net, std.sys.Fs, std.os.Libc } {
     if !sp.active || sp.send_offset >= sp.len {
         return .Ended
     }
@@ -117,7 +117,7 @@ priv fn spool_send_step(mut sp: ReqSpool, upstream_fd: i32) -> IoStep needs { st
 }
 
 /// Closes the spool FD and removes any fallback path.
-priv fn spool_close(mut sp: ReqSpool) needs { std.sys.Fs } {
+priv fn spool_close(mut sp: ReqSpool) needs { std.sys.Fs, std.os.Libc } {
     if sp.fd >= 0i32 {
         close_raw_file(sp.fd)
         sp.fd = -1i32
